@@ -254,6 +254,13 @@ class GODiff:
                 config.pop(key, None)
         n_samples = config.pop("n_samples", self.sample_batch_size)
 
+        # Novelty guidance repels samples from what has already been found.
+        # Default the reference set to the current buffer, and re-supply it on
+        # every call: AGeDi featurises it with the *current* score model, and
+        # those features are meaningless across retrainings.
+        if config.get("novelty_guidance") is not None:
+            config.setdefault("novelty_reference", self.buffer)
+
         atoms_list = sample(self.diffusion, n_samples=n_samples, **config)
 
         template = config.get("template")
@@ -731,15 +738,25 @@ class GODiff:
         # Disable force-field guidance on the first iteration (cold start)
         # by passing a temporary config without ForceFieldGuidanceConfig.
         ffg_config = self.sample_config.get("ForceFieldGuidanceConfig")
+        novelty_config = self.sample_config.get("novelty_guidance")
 
         i = 0
         while i < max_iterations:
             print(f"\n{'='*50}\nSTAGE {i}\n{'='*50}")
 
             t_iter_start = time.perf_counter()
-            # Suppress force-field guidance on the first (cold-start) iteration.
-            exclude = {"ForceFieldGuidanceConfig"} if i == 0 and ffg_config is not None else None
-            stage_info = self.sample_stage(i, data_writer, logdir, exclude_sample_keys=exclude)
+            # Suppress optional guidance on the first (cold-start) iteration.
+            exclude = set()
+            if i == 0 and ffg_config is not None:
+                exclude.add("ForceFieldGuidanceConfig")
+            # On iteration 0 the buffer is empty, so there is nothing to repel
+            # from and the score model is untrained — its features carry no
+            # information about structural similarity.
+            if i == 0 and novelty_config is not None:
+                exclude.add("novelty_guidance")
+            stage_info = self.sample_stage(
+                i, data_writer, logdir, exclude_sample_keys=exclude or None
+            )
 
             temperature = self.temperature_schedule.temperature
             print(
