@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 from copy import deepcopy
+from dataclasses import replace
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -31,6 +32,7 @@ from go_diff.controllers import (
     BufferController,
     MomentumConsensusStop,
     FlopsAndTimingCallback,
+    NoveltySchedule,
 )
 from go_diff.utils import boltzmann_weights, effective_sample_size
 from .logger import GODiffLogger
@@ -144,6 +146,7 @@ class GODiff:
         sample_controller: SampleController | None = None,
         buffer_controller: BufferController | None = None,
         training_controller: TrainingController | None = None,
+        novelty_schedule: "NoveltySchedule | None" = None,
         sample_config: dict | None = None,
         dataset_config: dict | None = None,
         trainer_config: dict | None = None,
@@ -163,6 +166,9 @@ class GODiff:
         self.sample_controller = sample_controller or SampleController()
         self.training_controller = training_controller or MomentumConsensusStop()
         self.buffer_controller = buffer_controller or BufferController()
+        # Optional: ramps novelty guidance up as the temperature anneals.
+        # None keeps whatever fixed guidance sample_config specifies.
+        self.novelty_schedule = novelty_schedule
 
         self.sample_config: dict = sample_config or {}
         self.dataset_config: dict = dataset_config or {}
@@ -260,6 +266,17 @@ class GODiff:
         # those features are meaningless across retrainings.
         if config.get("novelty_guidance") is not None:
             config.setdefault("novelty_reference", self.buffer)
+
+            # Ramp the repulsion up as the run anneals.  dataclasses.replace
+            # returns a copy, so the caller's sample_config is never mutated
+            # and the schedule stays the single source of truth for guidance.
+            if self.novelty_schedule is not None:
+                guidance = self.novelty_schedule.get_guidance(
+                    self.temperature_schedule
+                )
+                config["novelty_guidance"] = replace(
+                    config["novelty_guidance"], guidance=guidance
+                )
 
         atoms_list = sample(self.diffusion, n_samples=n_samples, **config)
 

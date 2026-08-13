@@ -100,6 +100,49 @@ def test_no_reference_added_when_guidance_is_absent(captured):
     assert "novelty_reference" not in captured[0]
 
 
+def test_schedule_overrides_the_configured_guidance(captured):
+    """With a NoveltySchedule, guidance comes from the temperature ramp."""
+    from dataclasses import dataclass
+
+    from go_diff.controllers import NoveltySchedule
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+        sigma: float = 0.3
+
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": _Config()},
+        novelty_schedule=NoveltySchedule(max_guidance=1.0, power=1.0),
+    )
+    gd.buffer = [_make_atoms(-1.0)]
+    gd.temperature_schedule.history = [10.0, 2.5]
+    gd.temperature_schedule.temperature = 2.5  # progress = 0.75
+
+    gd.sample()
+
+    assert captured[0]["novelty_guidance"].guidance == pytest.approx(0.75)
+    # Other fields survive, and the caller's object is not mutated.
+    assert captured[0]["novelty_guidance"].sigma == 0.3
+    assert gd.sample_config["novelty_guidance"].guidance == 5.0
+
+
+def test_without_a_schedule_the_configured_guidance_is_used(captured):
+    """No schedule means the fixed value in sample_config is passed through."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+
+    gd = _make_godiff(sample_config={"novelty_guidance": _Config()})
+    gd.buffer = [_make_atoms(-1.0)]
+
+    gd.sample()
+
+    assert captured[0]["novelty_guidance"].guidance == 5.0
+
+
 def test_exclude_keys_suppresses_guidance_and_reference(captured):
     """Excluding novelty_guidance must not leave an orphan reference behind.
 
