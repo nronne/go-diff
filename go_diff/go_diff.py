@@ -33,6 +33,7 @@ from go_diff.controllers import (
     MomentumConsensusStop,
     FlopsAndTimingCallback,
     NoveltySchedule,
+    NoveltySelector,
 )
 from go_diff.utils import boltzmann_weights, effective_sample_size
 from .logger import GODiffLogger
@@ -126,6 +127,23 @@ class GODiff:
         Defaults to ``None`` (no filtering).  Pass
         ``[MinEnergyFilter(-500.0)]`` to replicate the former
         ``GODiff(min_E=-500.0)`` behaviour.
+    novelty_selector : NoveltySelector or None, optional
+        Enables oversample-then-select.  Instead of evaluating every structure
+        the diffusion model produces, each iteration generates a large
+        candidate pool (1000 by default) and hands the calculator only the
+        candidates that are low in predicted energy and dissimilar both to the
+        replay buffer and to each other, until the ESS target is met.  The
+        ESS target itself is untouched — this changes *which* structures are
+        evaluated, not how many.
+
+        Requires an AGeDi build with :mod:`agedi.diffusion.novelty`; predicted
+        energies additionally require a model trained with a force-field
+        regressor, and selection falls back to novelty alone without one.
+
+        Skipped on iteration 0, where the score model is untrained and its
+        features carry no information about structural similarity — the same
+        reason novelty *guidance* is suppressed there.  ``None`` (the default)
+        keeps the plain sample-and-evaluate loop.
     buffer_filters : list of Filter, optional
         Sequence of callables ``(atoms: Atoms) -> bool`` applied when
         rebuilding the buffer from ``all_data``.  A structure from
@@ -147,6 +165,7 @@ class GODiff:
         buffer_controller: BufferController | None = None,
         training_controller: TrainingController | None = None,
         novelty_schedule: "NoveltySchedule | None" = None,
+        novelty_selector: "NoveltySelector | None" = None,
         sample_config: dict | None = None,
         dataset_config: dict | None = None,
         trainer_config: dict | None = None,
@@ -169,6 +188,9 @@ class GODiff:
         # Optional: ramps novelty guidance up as the temperature anneals.
         # None keeps whatever fixed guidance sample_config specifies.
         self.novelty_schedule = novelty_schedule
+        # Optional: oversample a candidate pool and evaluate only the best,
+        # most dissimilar members of it.  None keeps the plain loop.
+        self.novelty_selector = novelty_selector
 
         self.sample_config: dict = sample_config or {}
         self.dataset_config: dict = dataset_config or {}
@@ -236,7 +258,12 @@ class GODiff:
     # Sampling & evaluation
     # ------------------------------------------------------------------
 
-    def sample(self, exclude_keys: set[str] | None = None) -> list[Atoms]:
+    def sample(
+        self,
+        exclude_keys: set[str] | None = None,
+        n_samples: int | None = None,
+        batch_size: int | None = None,
+    ) -> list[Atoms]:
         """Sample structures from the current diffusion model.
 
         Uses :attr:`sample_config` as keyword arguments forwarded to
@@ -248,6 +275,15 @@ class GODiff:
         exclude_keys : set of str or None
             Keys to temporarily omit from :attr:`sample_config` for this call.
             Useful for suppressing optional guidance on the first iteration.
+        n_samples : int or None
+            Number of structures to generate, overriding the ``"n_samples"``
+            key of :attr:`sample_config` (which itself defaults to
+            :attr:`sample_batch_size`).
+        batch_size : int or None
+            Structures per diffusion forward pass, overriding any
+            ``"batch_size"`` in :attr:`sample_config`.  Bounded by GPU memory
+            and independent of *n_samples*, over which :func:`agedi.sample`
+            loops internally.
 
         Returns
         -------
@@ -258,7 +294,10 @@ class GODiff:
         if exclude_keys:
             for key in exclude_keys:
                 config.pop(key, None)
-        n_samples = config.pop("n_samples", self.sample_batch_size)
+        if batch_size is not None:
+            config["batch_size"] = batch_size
+        requested = config.pop("n_samples", self.sample_batch_size)
+        n_samples = requested if n_samples is None else n_samples
 
         # Novelty guidance repels samples from what has already been found.
         # Default the reference set to the current buffer, and re-supply it on
@@ -325,6 +364,103 @@ class GODiff:
                 atoms.calc.name = f"Iteration{iteration}"
 
         return atoms_list
+
+    # ------------------------------------------------------------------
+    # Candidate featurisation & energy prediction
+    # ------------------------------------------------------------------
+
+    def _feature_cutoff(self) -> float:
+        """Neighbour-list cutoff (Å) to featurise candidates with.
+
+        Prefers the selector's explicit setting, then the cutoff the sampler
+        was configured with, so features are built on the same graphs the
+        structures were generated on.
+
+        Returns
+        -------
+        float
+        """
+        if self.novelty_selector is not None and self.novelty_selector.cutoff is not None:
+            return float(self.novelty_selector.cutoff)
+        return float(self.sample_config.get("cutoff", 6.0))
+
+    def featurise(self, structures: list[Atoms]) -> np.ndarray | None:
+        """Compute one feature vector per structure with the score model.
+
+        Delegates to AGeDi's
+        :meth:`~agedi.diffusion.novelty.FeatureArchive.from_structures`, so
+        selection and novelty guidance share one feature space.
+
+        .. warning::
+
+           Features live in the score model's activation space and are only
+           comparable within one model generation.  Recompute them after every
+           retraining rather than caching across iterations.
+
+        Parameters
+        ----------
+        structures : list of ase.Atoms
+
+        Returns
+        -------
+        np.ndarray or None
+            Unit-norm features of shape ``(len(structures), n_features)``, or
+            ``None`` when *structures* is empty.
+        """
+        if not structures:
+            return None
+
+        # Imported lazily: novelty lives in newer AGeDi builds only, and
+        # GO-Diff must stay importable without it.
+        from agedi.diffusion.novelty import FeatureArchive
+
+        selector = self.novelty_selector or NoveltySelector()
+        archive = FeatureArchive.from_structures(
+            self.diffusion.score_model,
+            structures,
+            cutoff=self._feature_cutoff(),
+            batch_size=selector.feature_batch_size,
+            pool=selector.pool,
+        )
+        return archive.features.detach().cpu().numpy()
+
+    def predict_energies(self, structures: list[Atoms]) -> np.ndarray | None:
+        """Predict energies for *structures* with the diffusion regressor.
+
+        Parameters
+        ----------
+        structures : list of ase.Atoms
+
+        Returns
+        -------
+        np.ndarray or None
+            Predicted energies of shape ``(len(structures),)``, or ``None``
+            when the model carries no regressor or the selector has predicted
+            energies switched off.  A ``None`` here is not an error: selection
+            simply falls back to novelty alone.
+        """
+        if not structures:
+            return None
+        selector = self.novelty_selector
+        if selector is not None and not selector.use_predicted_energy:
+            return None
+        if getattr(self.diffusion, "regressor_model", None) is None:
+            return None
+
+        from agedi import predict
+
+        batch_size = selector.feature_batch_size if selector is not None else 64
+        predicted = predict(
+            self.diffusion,
+            structures,
+            batch_size=batch_size,
+            cutoff=self._feature_cutoff(),
+        )
+        # predict() returns fresh Atoms objects in input order; only the
+        # energies are wanted, and they map back positionally.
+        return np.array(
+            [atoms.get_potential_energy() for atoms in predicted], dtype=float
+        )
 
     # ------------------------------------------------------------------
     # Boltzmann weighting helpers
@@ -527,6 +663,190 @@ class GODiff:
         self.buffer = [valid_data[i] for i in sorter[: self.buffer_controller.get_buffer_size()]]
 
     # ------------------------------------------------------------------
+    # Candidate collection
+    # ------------------------------------------------------------------
+
+    def _collect_direct(
+        self,
+        iteration: int,
+        current_temperature: float | None,
+        exclude_keys: set[str] | None,
+    ) -> tuple[list[Atoms], dict[str, float]]:
+        """Sample and evaluate in lockstep until the ESS target is met.
+
+        Every structure the diffusion model produces is handed to the
+        calculator.  This is the original GO-Diff loop, used whenever no
+        :class:`~go_diff.controllers.NoveltySelector` is configured.
+
+        Parameters
+        ----------
+        iteration : int
+            Current outer-loop iteration index.
+        current_temperature : float or None
+            Temperature to evaluate the ESS at; ``None`` on the first
+            iteration.
+        exclude_keys : set of str or None
+            Keys to omit from :attr:`sample_config`.
+
+        Returns
+        -------
+        tuple of (list of ase.Atoms, dict)
+            The accepted structures and a dict of wall-clock timings.
+        """
+        iteration_data: list[Atoms] = []
+        sampling_wall_s = 0.0
+        evaluation_wall_s = 0.0
+
+        while self.sample_controller.continue_sampling(
+            [a.get_potential_energy() for a in iteration_data],
+            current_temperature,
+        ):
+            t0 = time.perf_counter()
+            new_samples = self.sample(exclude_keys=exclude_keys)
+            sampling_wall_s += time.perf_counter() - t0
+            new_samples = self._apply_after_sample_filters(new_samples)
+
+            t0 = time.perf_counter()
+            new_samples = self.evaluate(new_samples, iteration=iteration)
+            evaluation_wall_s += time.perf_counter() - t0
+
+            new_samples = self._apply_after_potential_filters(new_samples)
+            iteration_data.extend(new_samples)
+
+        return iteration_data, dict(
+            sampling_wall_s=sampling_wall_s,
+            evaluation_wall_s=evaluation_wall_s,
+            selection_wall_s=0.0,
+            n_candidates=float(len(iteration_data)),
+        )
+
+    def _collect_by_selection(
+        self,
+        iteration: int,
+        current_temperature: float | None,
+        exclude_keys: set[str] | None,
+    ) -> tuple[list[Atoms], dict[str, float]]:
+        """Oversample a candidate pool, then evaluate only the best picks.
+
+        The pool is generated and featurised once, which is what makes this
+        affordable: the calculator sees only what the ESS target requires,
+        while the selector chooses those few from a thousand.  Selection
+        rounds continue until :attr:`sample_controller` is satisfied, with
+        every pick joining the reference set so later rounds stay away from
+        structures this iteration has already spent a calculator call on.
+
+        Parameters
+        ----------
+        iteration : int
+            Current outer-loop iteration index.
+        current_temperature : float or None
+            Temperature to evaluate the ESS at.
+        exclude_keys : set of str or None
+            Keys to omit from :attr:`sample_config`.
+
+        Returns
+        -------
+        tuple of (list of ase.Atoms, dict)
+            The accepted structures and a dict of wall-clock timings.
+        """
+        selector = self.novelty_selector
+        iteration_data: list[Atoms] = []
+        sampling_wall_s = 0.0
+        evaluation_wall_s = 0.0
+        selection_wall_s = 0.0
+        n_candidates = 0
+
+        pool: list[Atoms] = []
+        pool_features: np.ndarray | None = None
+        pool_energies: np.ndarray | None = None
+        refills = 0
+
+        # The buffer holds what the run has already found; picks are appended
+        # as they are made so a batch never doubles up on one basin.
+        t0 = time.perf_counter()
+        reference_features = self.featurise(self.buffer)
+        selection_wall_s += time.perf_counter() - t0
+
+        while self.sample_controller.continue_sampling(
+            [a.get_potential_energy() for a in iteration_data],
+            current_temperature,
+        ):
+            if not pool:
+                if refills > selector.max_refills:
+                    print(
+                        f"Candidate pool exhausted after {refills} refills; "
+                        f"stopping with {len(iteration_data)} structures."
+                    )
+                    break
+                refills += 1
+
+                t0 = time.perf_counter()
+                candidates = self.sample(
+                    exclude_keys=exclude_keys,
+                    n_samples=selector.n_candidates,
+                    batch_size=selector.candidate_batch_size,
+                )
+                sampling_wall_s += time.perf_counter() - t0
+
+                candidates = self._apply_after_sample_filters(candidates)
+                n_candidates += len(candidates)
+                if not candidates:
+                    print(
+                        f"All {selector.n_candidates} candidates were rejected "
+                        "by the after-sample filters."
+                    )
+                    continue
+
+                t0 = time.perf_counter()
+                pool = candidates
+                pool_features = self.featurise(pool)
+                pool_energies = self.predict_energies(pool)
+                selection_wall_s += time.perf_counter() - t0
+
+            # Never select more than max_N would let us keep.
+            room = self.sample_controller.max_N - len(iteration_data)
+            k = max(1, min(self.sample_batch_size, room))
+
+            t0 = time.perf_counter()
+            picked = selector.select(
+                pool_features,
+                k,
+                reference_features=reference_features,
+                candidate_energies=pool_energies,
+            )
+            selection_wall_s += time.perf_counter() - t0
+
+            new_samples = [pool[i] for i in picked]
+            picked_features = pool_features[picked]
+            reference_features = (
+                picked_features
+                if reference_features is None
+                else np.concatenate([reference_features, picked_features])
+            )
+
+            # Drop the picks from the pool: they are about to be evaluated,
+            # and a structure is only worth one calculator call.
+            keep = np.setdiff1d(np.arange(len(pool)), picked)
+            pool = [pool[i] for i in keep]
+            pool_features = pool_features[keep]
+            if pool_energies is not None:
+                pool_energies = pool_energies[keep]
+
+            t0 = time.perf_counter()
+            new_samples = self.evaluate(new_samples, iteration=iteration)
+            evaluation_wall_s += time.perf_counter() - t0
+
+            new_samples = self._apply_after_potential_filters(new_samples)
+            iteration_data.extend(new_samples)
+
+        return iteration_data, dict(
+            sampling_wall_s=sampling_wall_s,
+            evaluation_wall_s=evaluation_wall_s,
+            selection_wall_s=selection_wall_s,
+            n_candidates=float(n_candidates),
+        )
+
+    # ------------------------------------------------------------------
     # Stage methods
     # ------------------------------------------------------------------
 
@@ -539,9 +859,12 @@ class GODiff:
     ) -> dict:
         """Run one sampling-and-evaluation stage.
 
-        Samples structures until :attr:`sample_controller` is satisfied,
-        evaluates them, filters unphysical structures, updates the temperature,
-        and rebuilds the replay buffer.
+        Collects structures until :attr:`sample_controller` is satisfied —
+        either by evaluating everything the model samples, or, when a
+        :class:`~go_diff.controllers.NoveltySelector` is configured, by
+        evaluating only the best picks from a large candidate pool — then
+        filters unphysical structures, updates the temperature, and rebuilds
+        the replay buffer.
 
         Parameters
         ----------
@@ -562,38 +885,33 @@ class GODiff:
             Keys: ``temperature``, ``new_energies``, ``new_forces``,
             ``all_energies``, ``all_forces``, ``buffer_energies``,
             ``buffer_forces``, ``ess``, ``sampling_wall_s``,
-            ``evaluation_wall_s``.
+            ``evaluation_wall_s``, ``selection_wall_s``, ``n_candidates``.
         """
         current_temperature = self.temperature_schedule.temperature
-
-        sampling_wall_s = 0.0
-        evaluation_wall_s = 0.0
-        iteration_data: list[Atoms] = []
 
         if iteration == 0 and self.seed_structures is not None:
             t0 = time.perf_counter()
             new_samples = self.evaluate(self.seed_structures, iteration=iteration)
-            evaluation_wall_s += time.perf_counter() - t0
+            evaluation_wall_s = time.perf_counter() - t0
 
-            new_samples = self._apply_after_potential_filters(new_samples)
-            iteration_data.extend(new_samples)
+            iteration_data = self._apply_after_potential_filters(new_samples)
+            timings = dict(
+                sampling_wall_s=0.0,
+                evaluation_wall_s=evaluation_wall_s,
+                selection_wall_s=0.0,
+                n_candidates=float(len(iteration_data)),
+            )
 
+        # Selection needs a score model that has been trained at least once:
+        # on iteration 0 its features say nothing about structural similarity.
+        elif self.novelty_selector is not None and iteration > 0:
+            iteration_data, timings = self._collect_by_selection(
+                iteration, current_temperature, exclude_sample_keys
+            )
         else:
-            while self.sample_controller.continue_sampling(
-                [a.get_potential_energy() for a in iteration_data],
-                current_temperature,
-            ):
-                t0 = time.perf_counter()
-                new_samples = self.sample(exclude_keys=exclude_sample_keys)
-                sampling_wall_s += time.perf_counter() - t0
-                new_samples = self._apply_after_sample_filters(new_samples)
-
-                t0 = time.perf_counter()
-                new_samples = self.evaluate(new_samples, iteration=iteration)
-                evaluation_wall_s += time.perf_counter() - t0
-
-                new_samples = self._apply_after_potential_filters(new_samples)
-                iteration_data.extend(new_samples)
+            iteration_data, timings = self._collect_direct(
+                iteration, current_temperature, exclude_sample_keys
+            )
 
         # Save this iteration's structures
         name = f"{current_temperature:.3f}" if current_temperature is not None else "initial"
@@ -670,8 +988,7 @@ class GODiff:
             buffer_energies=buffer_energies,
             buffer_forces=buffer_forces,
             ess=ess,
-            sampling_wall_s=sampling_wall_s,
-            evaluation_wall_s=evaluation_wall_s,
+            **timings,
         )
         return stage_info
 

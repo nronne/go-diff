@@ -71,7 +71,9 @@ class GODiffLogger:
         iteration_wall_s=None,
         sampling_wall_s=None,
         evaluation_wall_s=None,
+        selection_wall_s=None,
         training_wall_s=None,
+        n_candidates=None,
     ):
         """Log all important metrics for a single GO-Diff iteration.
 
@@ -106,8 +108,16 @@ class GODiffLogger:
             Wall-clock time (seconds) spent in diffusion model inference.
         evaluation_wall_s : float or None
             Wall-clock time (seconds) spent calling the energy/force calculator.
+        selection_wall_s : float or None
+            Wall-clock time (seconds) spent featurising candidates, predicting
+            their energies, and running novelty selection.  Zero when no
+            :class:`~go_diff.controllers.NoveltySelector` is configured.
         training_wall_s : float or None
             Wall-clock time (seconds) spent in model training.
+        n_candidates : int or None
+            Number of structures generated and offered to the selector this
+            iteration, of which only ``n_new_samples`` were evaluated.  Their
+            ratio is the calculator saving that oversampling bought.
         """
         w = self.writer
 
@@ -200,8 +210,18 @@ class GODiffLogger:
             w.add_scalar("timing/sampling_wall_s", float(sampling_wall_s), step)
         if evaluation_wall_s is not None:
             w.add_scalar("timing/evaluation_wall_s", float(evaluation_wall_s), step)
+        if selection_wall_s is not None:
+            w.add_scalar("timing/selection_wall_s", float(selection_wall_s), step)
         if training_wall_s is not None:
             w.add_scalar("timing/training_wall_s", float(training_wall_s), step)
+
+        # --- candidate pool ---
+        if n_candidates is not None:
+            w.add_scalar("selection/n_candidates", float(n_candidates), step)
+            if n_candidates > 0:
+                w.add_scalar(
+                    "selection/accept_fraction", n_new / float(n_candidates), step
+                )
 
         # --- custom analysis figures ---
         self.log_analysis(

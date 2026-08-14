@@ -34,6 +34,11 @@ High-level package layout
     dimensionless heat capacity C(T) = Var(E) / T²
   - ``SampleController``: stops sampling when the Effective Sample Size (ESS)
     reaches a target threshold
+  - ``NoveltySelector``: oversamples a large candidate pool and evaluates only
+    the candidates that are low in predicted energy and dissimilar to both the
+    buffer and each other
+  - ``NoveltySchedule``: ramps AGeDi's novelty guidance up as the temperature
+    anneals
   - ``MomentumConsensusStop``: stops training when gradient–momentum cosine
     similarity drops below a fraction of its peak value
   - ``AdaptiveRefinementStop``: alternative stop criterion based on split-batch
