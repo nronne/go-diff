@@ -19,6 +19,24 @@ Primary publications
    **Physical Review B** **110**, 235427 (2024).
    DOI: https://doi.org/10.1103/PhysRevB.110.235427
 
+Methods adopted from other work
+-------------------------------
+
+4. J. González, Z. Dai, P. Hennig and N. D. Lawrence,
+   *Batch Bayesian Optimization via Local Penalization*,
+   **AISTATS 2016**, PMLR **51**, 648–657.
+   URL: https://proceedings.mlr.press/v51/gonzalez16a.html
+
+5. M. K. Bisbo and B. Hammer,
+   *Global optimization of atomistic structure enhanced by machine learning*
+   (GOFEE), **Physical Review B** **105**, 245404 (2022).
+   DOI: https://doi.org/10.1103/PhysRevB.105.245404
+
+6. G. Corso, Y. Xu, V. De Bortoli, R. Barzilay and T. Jaakkola,
+   *Particle Guidance: non-I.I.D. Diverse Sampling with Diffusion Models*,
+   **ICLR 2024**.
+   URL: https://arxiv.org/abs/2310.13102
+
 How this documentation maps to the papers
 ------------------------------------------
 
@@ -28,6 +46,11 @@ How this documentation maps to the papers
   model in GO-Diff is presented in ref. 2
 - The surface supported diffusion model including its confinement and
   correspond methodology is introduced in ref. 3.
+- The greedy quality-diversity rule behind
+  :class:`~go_diff.controllers.NoveltySelector` is the local penalization of
+  ref. 4, applied in the learned feature space of ref. 6 rather than to a
+  Gaussian-process acquisition.  Enforcing feature-space diversity among the
+  candidates a global-optimisation loop evaluates follows ref. 5.
 
 
 Suggested citation

@@ -114,6 +114,40 @@ z-coordinate range within which new atoms are generated.  Setting
   – waits at least 100 training steps then stops when gradient–momentum
   agreement has been below 90 % of its peak for 250 steps.
 
+**Spending fewer calculator calls (optional)**
+
+When the calculator is the bottleneck — DFT, or a slow MLIP — add a
+:class:`~go_diff.controllers.NoveltySelector`:
+
+.. code-block:: python
+
+   from go_diff.controllers import NoveltySelector
+
+   godiff = GODiff(
+       ...,
+       novelty_selector=NoveltySelector(),
+   )
+
+Each iteration then generates 1000 candidates in batches of 256 and evaluates
+only those that are low in predicted energy and unlike anything already in the
+buffer, until the same ESS target is met.  The ESS target and ``max_N`` are
+unchanged, so the calculator budget per iteration does not grow — the pool just
+gives the selector something to choose from.
+
+Two knobs matter in practice:
+
+* ``sigma`` (default ``0.5``) – the feature distance below which two structures
+  count as duplicates.  Match it to the ``sigma`` of any
+  ``NoveltyGuidanceConfig`` you pass in ``sample_config``.
+* ``energy_penalty`` – how many eV of excess energy a duplicate is worth.
+  Leave it at ``None`` to calibrate it per iteration from the spread of
+  predicted energies, or pin it (e.g. ``0.5``) once you know your system's
+  energy scale.
+
+Predicted energies need a model trained with a force-field regressor (see
+``regressor_data`` in ``dataset_config``); without one the selector still runs,
+picking on novelty alone.
+
 **GODiff.run**
 
 Calling ``godiff.run(max_iterations=20)`` starts the outer loop.  Output is
@@ -133,6 +167,8 @@ Monitoring with TensorBoard
 Key scalars to watch:
 
 * ``iteration/best_energy`` – global minimum energy found so far.
+* ``selection/accept_fraction`` – with a ``NoveltySelector``, the share of
+  generated candidates that reached the calculator.
 * ``iteration/ess`` – effective sample size per iteration.
 * ``iteration/temperature`` – annealing temperature.
 * ``train/gradient_agreement_current`` – gradient–momentum cosine similarity.
