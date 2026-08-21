@@ -100,6 +100,68 @@ class MinDistFilter:
         return float(np.min(dists)) >= self.min_dist
 
 
+class ConnectivityFilter:
+    """Keep only structures whose atoms form a single connected component.
+
+    Two atoms are considered bonded when their distance is below
+    *bond_cutoff*; the structure passes when every atom is reachable from
+    every other atom through a chain of such bonds.
+
+    :class:`MinDistFilter` only screens atoms that are too *close*; it has no
+    opinion on atoms that are too *far*.  A diffusion sampler run with a wide
+    noise prior can produce structures where one or more atoms never make it
+    back to the cluster during the reverse trajectory -- a genuine floating
+    atom, physically meaningless, that ``MinDistFilter`` passes through
+    unchanged because every pairwise distance is comfortably above its
+    threshold.  This filter catches that failure mode instead.
+
+    Parameters
+    ----------
+    bond_cutoff : float
+        Maximum distance (Å) between two atoms for them to count as bonded.
+        Should comfortably exceed the system's equilibrium nearest-neighbour
+        distance (so real, compact structures are never rejected) while
+        being well short of "clearly a separate fragment". Default: 3.5,
+        roughly 1.3x the Au-Au nearest-neighbour distance (~2.7 Å); adjust
+        for other elements/systems.
+
+    Examples
+    --------
+    Supply as an ``after_sample_filters`` entry, alongside ``MinDistFilter``::
+
+        from go_diff.filter import ConnectivityFilter, MinDistFilter
+        after_sample_filters = [MinDistFilter(1.8), ConnectivityFilter(3.5)]
+    """
+
+    def __init__(self, bond_cutoff: float = 3.5) -> None:
+        self.bond_cutoff = bond_cutoff
+
+    def __call__(self, atoms: Atoms) -> bool:
+        n = len(atoms)
+        if n <= 1:
+            return True
+
+        positions = atoms.get_positions()
+        dists = np.linalg.norm(
+            positions[:, np.newaxis] - positions, axis=-1
+        )
+        adjacency = dists < self.bond_cutoff
+        np.fill_diagonal(adjacency, False)
+
+        # Breadth-first traversal from atom 0: the structure is connected iff
+        # every atom is reached.
+        visited = np.zeros(n, dtype=bool)
+        visited[0] = True
+        frontier = [0]
+        while frontier:
+            i = frontier.pop()
+            newly_reached = np.flatnonzero(adjacency[i] & ~visited)
+            visited[newly_reached] = True
+            frontier.extend(newly_reached.tolist())
+
+        return bool(visited.all())
+
+
 class FiniteFilter:
     """Keep only structures whose energy and forces are all finite.
 

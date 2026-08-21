@@ -5,6 +5,7 @@ from .filter import (
     MinEnergyFilter,
     MaxEnergyFilter,
     MinDistFilter,
+    ConnectivityFilter,
     FiniteFilter,
     EnergyWindowFilter,
 )
