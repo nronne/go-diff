@@ -546,6 +546,7 @@ class GODiff:
             cutoff=self._feature_cutoff(),
             batch_size=selector.feature_batch_size,
             pool=selector.pool,
+            fully_connected=getattr(self.diffusion, "fully_connected", False),
         )
         return archive.features.detach().cpu().numpy()
 
