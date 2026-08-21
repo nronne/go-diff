@@ -39,6 +39,9 @@ def _make_godiff(**kwargs) -> GODiff:
         diffusion=MagicMock(),
         temperature_schedule=TemperatureSchedule(k=1.0, fast=0.5, slow=0.9),
         sample_controller=SampleController(initial_N=4, max_N=8, target_ess=2),
+        # The energy-window guard is on by default; these tests exercise other
+        # behaviour on synthetic energy ranges it would otherwise trim.
+        energy_window=None,
     )
     defaults.update(kwargs)
     gd = GODiff(**defaults)

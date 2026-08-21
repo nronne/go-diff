@@ -74,6 +74,8 @@ class GODiffLogger:
         selection_wall_s=None,
         training_wall_s=None,
         n_candidates=None,
+        n_discarded_energy_window=None,
+        nan_rollbacks=None,
     ):
         """Log all important metrics for a single GO-Diff iteration.
 
@@ -118,6 +120,16 @@ class GODiffLogger:
             Number of structures generated and offered to the selector this
             iteration, of which only ``n_new_samples`` were evaluated.  Their
             ratio is the calculator saving that oversampling bought.
+        n_discarded_energy_window : int or None
+            Number of evaluated structures the intake guards rejected this
+            iteration, either for a non-finite energy/force or for sitting
+            more than ``energy_window`` eV above the best energy found so far.
+            A persistently high count means the model is spending calculator
+            calls on structures the run then throws away.
+        nan_rollbacks : int or None
+            Number of consecutive non-finite training failures at this
+            iteration; ``0`` for a healthy iteration.  A non-zero value marks
+            an iteration whose training was discarded and rolled back.
         """
         w = self.writer
 
@@ -214,6 +226,16 @@ class GODiffLogger:
             w.add_scalar("timing/selection_wall_s", float(selection_wall_s), step)
         if training_wall_s is not None:
             w.add_scalar("timing/training_wall_s", float(training_wall_s), step)
+
+        # --- intake guards & training health ---
+        if n_discarded_energy_window is not None:
+            w.add_scalar(
+                "iteration/n_discarded_energy_window",
+                float(n_discarded_energy_window),
+                step,
+            )
+        if nan_rollbacks is not None:
+            w.add_scalar("iteration/nan_rollbacks", float(nan_rollbacks), step)
 
         # --- candidate pool ---
         if n_candidates is not None:

@@ -31,6 +31,8 @@ def _unit(vectors) -> np.ndarray:
         {"candidate_batch_size": 0},
         {"sigma": 0.0},
         {"sigma": -1.0},
+        {"sigma": "bogus"},
+        {"sigma_k": 0},
         {"energy_penalty": -0.5},
         {"pool": "max"},
         {"max_refills": -1},
@@ -45,6 +47,49 @@ def test_defaults_match_the_documented_pool():
     selector = NoveltySelector()
     assert selector.n_candidates == 1000
     assert selector.candidate_batch_size == 256
+
+
+# ---------------------------------------------------------------------------
+# Bandwidth resolution ("median" / "knn" sigma)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_sigma_matches_the_shared_geometry_module():
+    from go_diff.controllers.geometry import resolve_sigma as _resolve
+
+    features = _unit(np.random.default_rng(6).normal(size=(10, 3)))
+    for sigma in [0.3, "median", "knn"]:
+        selector = NoveltySelector(sigma=sigma, sigma_k=4)
+        assert selector.resolve_sigma(features) == pytest.approx(
+            _resolve(sigma, features, sigma_k=4)
+        )
+
+
+def test_crowding_accepts_a_precomputed_sigma_override():
+    selector = NoveltySelector(sigma=0.5)
+    features = _unit([[1.0, 0.0], [0.0, 1.0]])
+    reference = _unit([[1.0, 0.0]])
+
+    default = selector.crowding(features, reference)
+    explicit = selector.crowding(features, reference, sigma=0.5)
+    other = selector.crowding(features, reference, sigma=0.1)
+
+    np.testing.assert_allclose(default, explicit)
+    assert not np.allclose(default, other)
+
+
+@pytest.mark.parametrize("sigma", ["median", "knn"])
+def test_select_runs_with_an_auto_resolved_bandwidth(sigma):
+    """A smoke test that select() resolves sigma once and reuses it for both
+    the initial crowding term and the incremental per-pick updates, rather
+    than erroring or drifting between the two."""
+    features = _unit(np.random.default_rng(5).normal(size=(12, 4)))
+    selector = NoveltySelector(sigma=sigma, sigma_k=3, energy_penalty=0.0)
+
+    picked = selector.select(features, k=4)
+
+    assert len(picked) == 4
+    assert len(set(picked)) == 4
 
 
 # ---------------------------------------------------------------------------

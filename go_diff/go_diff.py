@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import numpy as np
+import torch
 from numpy.typing import ArrayLike
 
 from ase import Atoms
@@ -25,6 +26,8 @@ from .filter import (
     MinEnergyFilter,
     MaxEnergyFilter,
     MinDistFilter,
+    FiniteFilter,
+    EnergyWindowFilter,
 )
 from go_diff.controllers import (
     TemperatureSchedule,
@@ -34,6 +37,9 @@ from go_diff.controllers import (
     FlopsAndTimingCallback,
     NoveltySchedule,
     NoveltySelector,
+    NoveltyWeighting,
+    NaNGuard,
+    model_is_finite,
 )
 from go_diff.utils import boltzmann_weights, effective_sample_size
 from .logger import GODiffLogger
@@ -127,6 +133,42 @@ class GODiff:
         Defaults to ``None`` (no filtering).  Pass
         ``[MinEnergyFilter(-500.0)]`` to replicate the former
         ``GODiff(min_E=-500.0)`` behaviour.
+
+        These run alongside the built-in intake guards described under
+        ``energy_window``, never instead of them: adding filters here cannot
+        switch the guards off.
+    energy_window : float or None, optional
+        Width, in eV, of the acceptance window around the best energy found so
+        far.  A structure whose energy exceeds ``best + energy_window`` is
+        discarded outright: it never reaches ``all_data``, the buffer,
+        ``all_data.traj``, or the regressor.
+
+        This matters because ``all_data`` is not merely an archive.  It sets
+        the annealing temperature through ``std(E)``, it is what the ESS is
+        measured on, and — when ``dataset_config`` requests
+        ``regressor_data`` — it is what the force-field regressor trains on,
+        which in turn is what :attr:`novelty_selector` picks candidates by.  A
+        handful of blown-up structures skew all four.  The default
+        ``buffer_filters`` gate only *buffer* membership, so without this
+        window the junk still does all of that damage.
+
+        The threshold is adaptive rather than absolute: it tightens by itself
+        as the search finds better minima, so it needs no advance knowledge of
+        the system's energy scale.  "Best so far" means the best energy that
+        was *kept* — the minimum over :attr:`all_data` — not the best ever
+        evaluated.  The difference matters when *after_potential_filters*
+        contains something like ``MinEnergyFilter(-500.0)``: a calculator's
+        spuriously deep false minimum is rejected by that filter and, because
+        it was rejected, never moves the window either.  Were it allowed to,
+        the threshold would drop thousands of eV below anything physical and
+        every real structure would be discarded from then on.
+
+        Implemented as an :class:`~go_diff.filter.EnergyWindowFilter` stored
+        on :attr:`energy_window_filter` and applied after
+        *after_potential_filters*, together with a
+        :class:`~go_diff.filter.FiniteFilter` applied before them that drops
+        ``nan``/``inf`` energies and forces.  ``None`` disables both guards.
+        Default: 50.0.
     novelty_selector : NoveltySelector or None, optional
         Enables oversample-then-select.  Instead of evaluating every structure
         the diffusion model produces, each iteration generates a large
@@ -152,6 +194,46 @@ class GODiff:
         ``[MaxEnergyFilter(0.0)]``, which restricts the buffer to structures
         with negative energy — reproducing the historical silent ``e < 0.0``
         filter.  Use an empty list (``[]``) to disable buffer-level filtering.
+    buffer_weighting : NoveltyWeighting or None, optional
+        Density-of-states correction to the weights the replay buffer is
+        drawn with (see :meth:`draw_weights`).  Plain Boltzmann-weighted
+        prioritised sampling gives a basin a buffer share set by how often
+        it happened to be *sampled*, not by how much Boltzmann mass it
+        holds; a basin found only a handful of times gets ~0 slots, stops
+        being trained on, and is never proposed again.  This corrects for
+        that by dividing each structure's Boltzmann weight by a Gaussian
+        kernel density estimate of its neighbourhood in the score model's
+        feature space, so degenerate or under-sampled basins keep a share of
+        the buffer proportional to their true Boltzmann mass instead of
+        their sample count.  ``None`` (the default) keeps plain Boltzmann
+        weighting, unchanged.  Features are recomputed from
+        :meth:`featurise` every call, since they are only meaningful for the
+        current score model generation; when features are unavailable
+        (older AGeDi builds without :mod:`agedi.diffusion.novelty`), this
+        falls back to plain Boltzmann weights with a one-time warning.
+    novelty_in_loss : bool
+        Whether :meth:`get_properties` (and therefore the training loss) uses
+        :attr:`buffer_weighting`'s corrected weights instead of plain
+        Boltzmann weights.  Correcting only the buffer draw is not enough to
+        preserve a mode on its own: the weighted loss still multiplies
+        under-sampled buffer members by ``exp(-dE/T)`` and effectively zeroes
+        their gradient.  Both the buffer draw and the loss need the
+        correction for a degenerate basin to survive the anneal.  Has no
+        effect when :attr:`buffer_weighting` is ``None``.  Default: ``False``.
+    nan_guard : bool
+        Install a :class:`~go_diff.controllers.NaNGuard` training callback and
+        act on it.  Without it, a run whose loss goes ``nan`` never stops:
+        :class:`~go_diff.controllers.MomentumConsensusStop` compares against a
+        ``nan`` agreement, and every such comparison is ``False``, so its
+        stopping condition cannot fire.  The run then trains on garbage until
+        its wall-clock limit expires.  With the guard on, :meth:`run` restores
+        the model from the last known-good state and retries the iteration.
+        Default: ``True``.
+    max_nan_retries : int
+        How many consecutive times :meth:`run` will roll back and retry an
+        iteration whose training went non-finite.  Once exhausted, the run
+        restores the last good model, saves it, and stops cleanly rather than
+        burning the remaining wall-clock budget.  Default: 3.
     device : str
         Device passed to the trainer / sampler.  Default: ``"cuda"``.
     """
@@ -166,6 +248,8 @@ class GODiff:
         training_controller: TrainingController | None = None,
         novelty_schedule: "NoveltySchedule | None" = None,
         novelty_selector: "NoveltySelector | None" = None,
+        buffer_weighting: "NoveltyWeighting | None" = None,
+        novelty_in_loss: bool = False,
         sample_config: dict | None = None,
         dataset_config: dict | None = None,
         trainer_config: dict | None = None,
@@ -177,6 +261,9 @@ class GODiff:
         after_potential_filters: list[Filter] | None = None,
         valid_structure_filters: list[Filter] | None = None,
         buffer_filters: list[Filter] | None = None,
+        energy_window: float | None = 50.0,
+        nan_guard: bool = True,
+        max_nan_retries: int = 3,
         device: str = "cuda",
     ) -> None:
         self.calculator = calculator
@@ -191,6 +278,13 @@ class GODiff:
         # Optional: oversample a candidate pool and evaluate only the best,
         # most dissimilar members of it.  None keeps the plain loop.
         self.novelty_selector = novelty_selector
+        # Optional: density-of-states correction to the buffer's draw
+        # weights, and optionally to the training weights too.
+        self.buffer_weighting = buffer_weighting
+        self.novelty_in_loss = novelty_in_loss
+        # Set once draw_weights has warned about missing features, so the
+        # run does not spam the log on every subsequent call.
+        self._weighting_fallback_warned = False
 
         self.sample_config: dict = sample_config or {}
         self.dataset_config: dict = dataset_config or {}
@@ -219,11 +313,37 @@ class GODiff:
         self.buffer_filters: list[Filter] = (
             buffer_filters if buffer_filters is not None else [MaxEnergyFilter(0.0)]
         )
+
+        # Intake guards.  Kept as their own passes rather than as entries in
+        # after_potential_filters: that list is combined with all(), which
+        # short-circuits, so a guard living inside it could be skipped, and
+        # adding filters of your own could silently switch the guards off.
+        # See _apply_after_potential_filters for the order they run in and
+        # why the energy window runs last.
+        self.energy_window_filter: EnergyWindowFilter | None = (
+            EnergyWindowFilter(energy_window) if energy_window is not None else None
+        )
+        self._finite_filter: FiniteFilter | None = (
+            FiniteFilter() if energy_window is not None else None
+        )
+        # Number of structures the guards dropped, reset per iteration by
+        # sample_stage and accumulated across every collection round in it.
+        self._n_guard_discarded: int = 0
+
+        self.nan_guard_enabled: bool = nan_guard
+        self.max_nan_retries: int = int(max_nan_retries)
+        self._nan_guard: NaNGuard | None = None
+
         self.device: str = device
 
         self._godiff_logger: GODiffLogger | None = None
         self._flops_timing_cb: FlopsAndTimingCallback | None = None
         self.trainer: object | None = None
+
+        # Last known-good model weights plus the run bookkeeping that goes
+        # with them; see _save_safe_state / _restore_safe_state.
+        self._safe_state_path: Path | None = None
+        self._safe_state: dict | None = None
 
         self.buffer: list[Atoms] = []
         self.all_data: list[Atoms] = []
@@ -247,6 +367,10 @@ class GODiff:
             self.training_controller,
             self._flops_timing_cb,
         ]
+
+        if self.nan_guard_enabled:
+            self._nan_guard = NaNGuard()
+            callbacks.append(self._nan_guard)
 
         self.trainer = create_trainer(
             max_time={"hours": max_time_hours},
@@ -317,6 +441,7 @@ class GODiff:
                     config["novelty_guidance"], guidance=guidance
                 )
 
+        print("sample config:", config)
         atoms_list = sample(self.diffusion, n_samples=n_samples, **config)
 
         template = config.get("template")
@@ -503,11 +628,72 @@ class GODiff:
         energies = np.array([atoms.get_potential_energy() for atoms in data])
         return effective_sample_size(energies, temperature)
 
+    def draw_weights(self, data: list[Atoms]) -> np.ndarray:
+        """Compute the weights *data* should be drawn/trained on.
+
+        Plain :meth:`compute_weights` when :attr:`buffer_weighting` is
+        ``None``.  Otherwise, features are recomputed from :meth:`featurise`
+        — never cached, since they live in the current score model's
+        activation space and are meaningless across retrainings — and
+        :attr:`buffer_weighting` applies its density-of-states correction
+        over *this* pool.
+
+        Falls back to plain Boltzmann weights, with a one-time warning, when
+        features are unavailable: either *data* is empty, or the running
+        AGeDi build lacks :mod:`agedi.diffusion.novelty` (an
+        :class:`ImportError` from :meth:`featurise`).  This keeps GO-Diff
+        importable and runnable without that module, as it is today.
+
+        Unlike :meth:`compute_weights`, this method's output must **not** be
+        used to measure agreement with the Boltzmann target — it is what the
+        buffer and, optionally, the loss are actually drawn on, and
+        :meth:`compute_weights`/:meth:`compute_ess` stay the plain Boltzmann
+        measurement of that.
+
+        Parameters
+        ----------
+        data : list of ase.Atoms
+            Structures with energies already attached.
+
+        Returns
+        -------
+        np.ndarray of float, shape ``(len(data),)``
+            Importance weights, summing to ``len(data)``.
+        """
+        if self.buffer_weighting is None:
+            return self.compute_weights(data)
+
+        try:
+            features = self.featurise(data)
+        except ImportError:
+            features = None
+
+        if features is None:
+            if not self._weighting_fallback_warned:
+                import warnings
+                warnings.warn(
+                    "buffer_weighting requires structure features, which are "
+                    "unavailable (empty data, or an AGeDi build without "
+                    "agedi.diffusion.novelty); falling back to plain "
+                    "Boltzmann weights.",
+                    stacklevel=2,
+                )
+                self._weighting_fallback_warned = True
+            return self.compute_weights(data)
+
+        temperature = self.temperature_schedule.get_temperature()
+        energies = np.array([atoms.get_potential_energy() for atoms in data])
+        return self.buffer_weighting.weights(features, energies, temperature)
+
     def get_properties(
         self,
         atoms_list: list[Atoms],
     ) -> list[dict]:
-        """Compute Boltzmann weights, energies, and forces for each structure.
+        """Compute training weights, energies, and forces for each structure.
+
+        Weights are plain Boltzmann weights, unless :attr:`novelty_in_loss`
+        is set and :attr:`buffer_weighting` is configured, in which case they
+        carry its density-of-states correction (see :meth:`draw_weights`).
 
         Parameters
         ----------
@@ -526,7 +712,13 @@ class GODiff:
         forces = [
             atoms.get_forces(apply_constraint=False) for atoms in atoms_list
         ]
-        weights = self.compute_weights(atoms_list)
+        # novelty_in_loss carries buffer_weighting's density-of-states
+        # correction into the training weights; otherwise plain Boltzmann.
+        weights = (
+            self.draw_weights(atoms_list)
+            if self.novelty_in_loss
+            else self.compute_weights(atoms_list)
+        )
 
         return [
             {"weight": float(w), "energy": float(e), "forces": f}
@@ -601,12 +793,36 @@ class GODiff:
         ]
 
     def _apply_after_potential_filters(self, data: list[Atoms]) -> list[Atoms]:
-        """Apply :attr:`after_potential_filters` to *data* and return survivors.
+        """Filter *data* right after evaluation, before it can reach ``all_data``.
 
-        Called right after energy/force evaluation.
-        When :attr:`after_potential_filters` is ``None`` (the default), all
-        structures are returned unchanged.  Otherwise a structure is kept only
-        when **every** filter returns ``True``.
+        Three passes, in this order:
+
+        1. :class:`~go_diff.filter.FiniteFilter` drops ``nan``/``inf`` energies
+           and forces.  One of those would otherwise turn the whole batch's
+           Boltzmann weights, its ESS, and the temperature update into ``nan``.
+        2. :attr:`after_potential_filters`, the user's own filters, combined
+           with ``all()`` as before.
+        3. :class:`~go_diff.filter.EnergyWindowFilter` rejects whatever sits
+           more than ``energy_window`` eV above the best energy found so far.
+
+        The window runs **last**, and its running minimum is folded from the
+        survivors of passes 1 and 2 only.  This ordering is the whole point:
+        a filter like ``MinEnergyFilter(-500.0)`` exists to reject a
+        calculator's spuriously deep false minima, and if such a structure
+        were allowed to set the window's reference point it would drag the
+        threshold thousands of eV below anything physical and reject every
+        real structure from then on.  Measuring against the best *kept* energy
+        keeps the invariant that the window's ``best`` equals ``min(E)`` over
+        :attr:`all_data`.
+
+        Because the window is a separate pass rather than an entry in
+        :attr:`after_potential_filters`, ``all()``'s short-circuiting cannot
+        skip it, and adding filters of your own can never switch it off — only
+        ``energy_window=None`` does that.
+
+        Increments :attr:`_n_guard_discarded` by the number of structures the
+        two built-in guards rejected; structures rejected by the user's own
+        filters are not counted.
 
         Parameters
         ----------
@@ -616,21 +832,47 @@ class GODiff:
         -------
         list of ase.Atoms
         """
-        if not self.after_potential_filters:
+        if not data:
             return data
-        return [
-            atoms for atoms in data
-            if all(f(atoms) for f in self.after_potential_filters)
-        ]
+
+        n_before = len(data)
+
+        if self._finite_filter is not None:
+            data = [atoms for atoms in data if self._finite_filter(atoms)]
+        n_non_finite = n_before - len(data)
+
+        if self.after_potential_filters:
+            data = [
+                atoms for atoms in data
+                if all(f(atoms) for f in self.after_potential_filters)
+            ]
+
+        n_outside_window = 0
+        window = self.energy_window_filter
+        if window is not None and data:
+            # Fold the whole surviving batch in before rejecting any of it, so
+            # a new record low found inside this batch also tightens the
+            # window applied to its siblings and the outcome does not depend
+            # on the order the batch happens to arrive in.
+            window.update([atoms.get_potential_energy() for atoms in data])
+            n_kept_before_window = len(data)
+            data = [atoms for atoms in data if window(atoms)]
+            n_outside_window = n_kept_before_window - len(data)
+
+        self._n_guard_discarded += n_non_finite + n_outside_window
+        return data
 
     def update_buffer(self) -> None:
-        """Rebuild :attr:`buffer` via Boltzmann-weighted prioritised sampling.
+        """Rebuild :attr:`buffer` via prioritised sampling.
 
         :attr:`buffer_filters` are applied to :attr:`all_data` to obtain the
         candidate pool; structures rejected by any filter are excluded.  When
         fewer candidates than the current buffer size are available, all
         candidates are used.  Otherwise a stochastic prioritised subset is
-        selected via reservoir-style key-based sorting.
+        selected via reservoir-style key-based sorting, drawn on
+        :meth:`draw_weights` — plain Boltzmann weights, or
+        :attr:`buffer_weighting`'s density-of-states correction when one is
+        configured.
         """
         # Apply buffer-level filters to the full accumulated dataset
         if self.buffer_filters:
@@ -656,7 +898,7 @@ class GODiff:
             self.buffer = valid_data
             return
 
-        weights = self.compute_weights(valid_data)
+        weights = self.draw_weights(valid_data)
         # Stochastic prioritised sampling: reservoir key trick
         keys = np.random.uniform(size=len(valid_data)) ** (1.0 / weights)
         sorter = np.argsort(keys)[::-1]
@@ -885,9 +1127,11 @@ class GODiff:
             Keys: ``temperature``, ``new_energies``, ``new_forces``,
             ``all_energies``, ``all_forces``, ``buffer_energies``,
             ``buffer_forces``, ``ess``, ``sampling_wall_s``,
-            ``evaluation_wall_s``, ``selection_wall_s``, ``n_candidates``.
+            ``evaluation_wall_s``, ``selection_wall_s``, ``n_candidates``,
+            ``n_discarded_energy_window``.
         """
         current_temperature = self.temperature_schedule.temperature
+        self._n_guard_discarded = 0
 
         if iteration == 0 and self.seed_structures is not None:
             t0 = time.perf_counter()
@@ -911,6 +1155,18 @@ class GODiff:
         else:
             iteration_data, timings = self._collect_direct(
                 iteration, current_temperature, exclude_sample_keys
+            )
+
+        if self._n_guard_discarded:
+            best = (
+                self.energy_window_filter.best
+                if self.energy_window_filter is not None
+                else float("nan")
+            )
+            print(
+                f"Energy guard discarded {self._n_guard_discarded} structure(s) "
+                f"this iteration (kept: E <= {best:.3f} + "
+                f"{self.energy_window_filter.window:.1f} eV)."
             )
 
         # Save this iteration's structures
@@ -988,6 +1244,7 @@ class GODiff:
             buffer_energies=buffer_energies,
             buffer_forces=buffer_forces,
             ess=ess,
+            n_discarded_energy_window=self._n_guard_discarded,
             **timings,
         )
         return stage_info
@@ -1005,9 +1262,8 @@ class GODiff:
 
         steps_per_epoch = max(1, len(self.buffer) // self.batch_size)
         epochs_to_add = max(1, self.max_steps_per_loop // steps_per_epoch)
-
         current_epoch = self.trainer.current_epoch
-        self.trainer.fit_loop.max_epochs = current_epoch + epochs_to_add
+        # self.trainer.fit_loop.max_epochs = current_epoch + epochs_to_add
 
         buffer_props = self.get_properties(self.buffer)
 
@@ -1021,15 +1277,128 @@ class GODiff:
         )
         train(self.diffusion, dataset, self.trainer)
 
-        # Save checkpoint
-        ckpt_path = str(
-            Path(self.trainer.log_dir) / f"diffusion_model_T{temperature:.2f}.ckpt"
-        )
-        self.trainer.save_checkpoint(ckpt_path)
-        print(f"Saved diffusion model checkpoint to {ckpt_path}")
+        # Save checkpoint — but never write a poisoned model over the
+        # temperature-named checkpoint.  run() is about to roll this stage
+        # back, and the checkpoint on disk should still be the last usable one.
+        if self.training_went_nonfinite():
+            print(
+                "Skipping the checkpoint for this stage: training produced "
+                "non-finite values."
+            )
+        else:
+            ckpt_path = str(
+                Path(self.trainer.log_dir) / f"diffusion_model_T{temperature:.2f}.ckpt"
+            )
+            self.trainer.save_checkpoint(ckpt_path)
+            print(f"Saved diffusion model checkpoint to {ckpt_path}")
 
         #ensure diffusion model stays on the correct device after training
         self.diffusion.to(self.device)
+
+    # ------------------------------------------------------------------
+    # NaN detection & rollback
+    # ------------------------------------------------------------------
+
+    def training_went_nonfinite(self) -> bool:
+        """Whether the last training stage produced ``nan`` or ``inf``.
+
+        Combines the two detectors: the :class:`~go_diff.controllers.NaNGuard`
+        callback, which trips on a non-finite loss or gradient during
+        training, and a direct sweep of the model's parameters, which catches
+        a model that went bad through a path the callback's hooks do not see.
+
+        Returns
+        -------
+        bool
+            ``False`` when the guard is disabled via ``nan_guard=False``.
+        """
+        if not self.nan_guard_enabled:
+            return False
+        if self._nan_guard is not None and self._nan_guard.triggered:
+            return True
+        return not model_is_finite(self.diffusion)
+
+    def _nonfinite_reason(self) -> str:
+        """Human-readable description of why the last stage was rejected."""
+        if self._nan_guard is not None and self._nan_guard.reason:
+            return self._nan_guard.reason
+        return "model parameters are non-finite after training"
+
+    def _save_safe_state(self, iteration: int) -> None:
+        """Record the current model and run bookkeeping as the rollback point.
+
+        Only the model weights are persisted.  Lightning re-runs
+        ``configure_optimizers`` on every ``trainer.fit`` call, so Adam's
+        moments and the LR scheduler are already rebuilt from scratch at each
+        GO-Diff iteration and cannot carry ``nan`` across one — the weights
+        are the only thing that survives to be restored.
+
+        A plain ``torch.save`` of the state dict is used rather than
+        ``trainer.save_checkpoint`` because it also works *before* the first
+        ``fit``, which is what gives iteration 0 something to fall back to.
+
+        Parameters
+        ----------
+        iteration : int
+            Outer-loop index this state belongs to; recorded for logging.
+        """
+        if self._safe_state_path is not None:
+            torch.save(self.diffusion.state_dict(), self._safe_state_path)
+
+        self._safe_state = dict(
+            temperature=self.temperature_schedule.temperature,
+            temperature_history=list(self.temperature_schedule.history),
+            buffer_size=self.buffer_controller.get_buffer_size(),
+            iteration=iteration,
+            n_data=len(self.all_data),
+        )
+
+    def _restore_safe_state(self) -> None:
+        """Roll the model and schedules back to the last :meth:`_save_safe_state`.
+
+        :attr:`all_data` is deliberately **not** rolled back.  Those are
+        completed calculator calls — the most expensive thing the run owns —
+        and the intake guards already keep non-finite energies out of them.
+        What is restored is the model, plus the temperature and buffer size,
+        so the retried iteration re-anneals from where the failed one started
+        instead of inheriting its annealing step.
+
+        The random state is deliberately left alone: a retry that replayed the
+        same sampling would simply reproduce the same failure.
+        """
+        if self._safe_state is None:
+            print("No safe state recorded yet; nothing to restore.")
+            return
+
+        if self._safe_state_path is not None and self._safe_state_path.exists():
+            state_dict = torch.load(
+                self._safe_state_path, map_location=self.device
+            )
+            self.diffusion.load_state_dict(state_dict)
+            self.diffusion.to(self.device)
+
+        # Defensive: Lightning normally rebuilds the optimiser each fit, but if
+        # a build ever reuses it, its Adam moments would still hold the nan.
+        for optimizer in (getattr(self.trainer, "optimizers", None) or []):
+            optimizer.state.clear()
+
+        if self._nan_guard is not None:
+            self._nan_guard.reset()
+
+        self.temperature_schedule.temperature = self._safe_state["temperature"]
+        self.temperature_schedule.history = list(
+            self._safe_state["temperature_history"]
+        )
+        self.buffer_controller.set_buffer_size(self._safe_state["buffer_size"])
+        self.update_buffer()
+
+        print(
+            "Restored the model and schedules from the state saved at "
+            f"iteration {self._safe_state['iteration']} "
+            f"(T={self._safe_state['temperature']}, "
+            f"buffer size {self._safe_state['buffer_size']}); "
+            f"{len(self.all_data)} evaluated structures kept."
+        )
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -1045,6 +1414,15 @@ class GODiff:
         Iterates over sampling and training stages, annealing the temperature
         after each iteration, until *max_iterations* is reached or the
         wall-clock limit is hit.
+
+        When :attr:`nan_guard_enabled` is set and a training stage produces
+        ``nan`` or ``inf``, that stage is discarded: the model and the
+        temperature/buffer schedules are restored from the last known-good
+        state and the same iteration is retried, up to
+        :attr:`max_nan_retries` consecutive times.  Evaluated structures are
+        kept across a rollback.  Once the retries are exhausted the run
+        restores the last good model and stops, rather than spending the rest
+        of its wall-clock budget training on garbage.
 
         Parameters
         ----------
@@ -1069,12 +1447,18 @@ class GODiff:
 
         data_writer = Trajectory(str(logdir / "all_data.traj"), mode="w")
 
+        # Rollback anchor.  Saved before the loop so that a NaN in the very
+        # first training stage still has somewhere to fall back to.
+        self._safe_state_path = logdir / "last_good_state.pt"
+        self._save_safe_state(iteration=0)
+
         # Disable force-field guidance on the first iteration (cold start)
         # by passing a temporary config without ForceFieldGuidanceConfig.
         ffg_config = self.sample_config.get("ForceFieldGuidanceConfig")
         novelty_config = self.sample_config.get("novelty_guidance")
 
         i = 0
+        nan_retries = 0
         while i < max_iterations:
             print(f"\n{'='*50}\nSTAGE {i}\n{'='*50}")
 
@@ -1110,11 +1494,53 @@ class GODiff:
                 i += 1
                 continue
 
+
             t_train_start = time.perf_counter()
             self._flops_timing_cb.reset()
             self.train_diffusion_stage()
             training_wall_s = time.perf_counter() - t_train_start
             iteration_wall_s = time.perf_counter() - t_iter_start
+
+            if self.training_went_nonfinite():
+                reason = self._nonfinite_reason()
+                nan_retries += 1
+                give_up = nan_retries > self.max_nan_retries
+
+                print(
+                    f"\nTraining went non-finite at iteration {i}: {reason}."
+                )
+                if give_up:
+                    print(
+                        f"That is {nan_retries} consecutive failures "
+                        f"(max_nan_retries={self.max_nan_retries}). Restoring "
+                        "the last good model and stopping the run."
+                    )
+                else:
+                    print(
+                        "Rolling back to the last good state and retrying "
+                        f"this iteration ({nan_retries}/{self.max_nan_retries})."
+                    )
+
+                if self._godiff_logger is not None:
+                    self._godiff_logger.log_iteration(
+                        i,
+                        **stage_info,
+                        training_wall_s=training_wall_s,
+                        iteration_wall_s=iteration_wall_s,
+                        nan_rollbacks=nan_retries,
+                    )
+
+                self._restore_safe_state()
+
+                if give_up:
+                    break
+                # Retry the *same* iteration index: the restore undid this
+                # iteration's annealing step, so the retry re-samples from the
+                # healthy model at the temperature it started from.
+                continue
+
+            nan_retries = 0
+            self._save_safe_state(iteration=i)
 
             if self._godiff_logger is not None:
                 self._godiff_logger.log_iteration(
@@ -1122,6 +1548,7 @@ class GODiff:
                     **stage_info,
                     training_wall_s=training_wall_s,
                     iteration_wall_s=iteration_wall_s,
+                    nan_rollbacks=0,
                 )
 
             i += 1

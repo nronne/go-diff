@@ -75,6 +75,9 @@ def _make_godiff(**kwargs) -> GODiff:
         # The default MinDistFilter would reject randomly-placed test atoms at
         # an unpredictable rate; the one test that cares supplies its own.
         after_sample_filters=[],
+        # The energy-window guard is on by default; these tests exercise other
+        # behaviour on synthetic energy ranges it would otherwise trim.
+        energy_window=None,
     )
     defaults.update(kwargs)
     gd = GODiff(**defaults)

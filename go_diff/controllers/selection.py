@@ -30,6 +30,8 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import ArrayLike
 
+from .geometry import _squared_distances, resolve_sigma
+
 
 class NoveltySelector:
     """Select a low-energy, mutually-dissimilar batch from a candidate pool.
@@ -76,13 +78,21 @@ class NoveltySelector:
         Number of structures generated per diffusion forward pass, forwarded to
         :func:`agedi.sample` as ``batch_size``.  Bounded by GPU memory, not by
         *n_candidates*.  Default: ``256``.
-    sigma : float
+    sigma : float or {"median", "knn"}
         Bandwidth of the Gaussian penalty in unit-normalised feature space,
         where distances lie in ``[0, 2]``.  Sets the radius of "too similar":
         a candidate more than a few ``sigma`` from everything known is
-        unpenalised.  Should match the ``sigma`` of any
-        :class:`~agedi.diffusion.NoveltyGuidanceConfig` in use, since both act
+        unpenalised.  A float is used verbatim.  ``"median"`` and ``"knn"``
+        instead resolve it fresh from the candidate pool on every
+        :meth:`select` call — see
+        :func:`go_diff.controllers.geometry.resolve_sigma` for what each
+        strategy computes.  Should match the ``sigma`` of any
+        :class:`~agedi.diffusion.NoveltyGuidanceConfig` in use and of
+        :class:`~go_diff.controllers.NoveltyWeighting`, since all three act
         on the same features.  Default: ``0.5``.
+    sigma_k : int
+        Neighbour rank used to resolve ``sigma`` when it is ``"knn"``.
+        Ignored otherwise.  Default: ``5``.
     energy_penalty : float or None
         :math:`\\lambda`, in eV: the energy handicap a candidate accepts for
         sitting exactly on top of one already-known structure.  ``None`` (the
@@ -128,7 +138,8 @@ class NoveltySelector:
         self,
         n_candidates: int = 1000,
         candidate_batch_size: int = 256,
-        sigma: float = 0.5,
+        sigma: float | str = 0.5,
+        sigma_k: int = 5,
         energy_penalty: float | None = None,
         use_predicted_energy: bool = True,
         pool: str = "mean",
@@ -142,8 +153,15 @@ class NoveltySelector:
             raise ValueError(
                 f"candidate_batch_size must be >= 1, got {candidate_batch_size}"
             )
-        if sigma <= 0.0:
+        if isinstance(sigma, str):
+            if sigma not in ("median", "knn"):
+                raise ValueError(
+                    f"sigma must be a float, 'median', or 'knn', got {sigma!r}"
+                )
+        elif sigma <= 0.0:
             raise ValueError(f"sigma must be > 0, got {sigma}")
+        if sigma_k < 1:
+            raise ValueError(f"sigma_k must be >= 1, got {sigma_k}")
         if energy_penalty is not None and energy_penalty < 0.0:
             raise ValueError(
                 f"energy_penalty must be >= 0 or None, got {energy_penalty}"
@@ -156,6 +174,7 @@ class NoveltySelector:
         self.n_candidates = n_candidates
         self.candidate_batch_size = candidate_batch_size
         self.sigma = sigma
+        self.sigma_k = sigma_k
         self.energy_penalty = energy_penalty
         self.use_predicted_energy = use_predicted_energy
         self.pool = pool
@@ -199,10 +218,27 @@ class NoveltySelector:
         spread = float(q75 - q25) / 1.349
         return spread if spread > 0.0 else 1.0
 
+    def resolve_sigma(self, features: np.ndarray) -> float:
+        """Resolve :attr:`sigma` to a concrete bandwidth for *features*.
+
+        Parameters
+        ----------
+        features : np.ndarray
+            The pool whose local scale sets the bandwidth when :attr:`sigma`
+            is ``"median"`` or ``"knn"`` — typically the candidate pool
+            passed to :meth:`select`.
+
+        Returns
+        -------
+        float
+        """
+        return resolve_sigma(self.sigma, features, sigma_k=self.sigma_k)
+
     def crowding(
         self,
         candidate_features: np.ndarray,
         reference_features: np.ndarray | None,
+        sigma: float | None = None,
     ) -> np.ndarray:
         """Summed Gaussian kernel from each candidate to a reference set.
 
@@ -213,6 +249,11 @@ class NoveltySelector:
         reference_features : np.ndarray or None
             Array of shape ``(n_references, n_features)``, or ``None`` / empty
             for no references.
+        sigma : float or None
+            Bandwidth to use.  ``None`` (default) resolves :attr:`sigma` from
+            *candidate_features* via :meth:`resolve_sigma`.  :meth:`select`
+            passes an explicit, already-resolved value so the initial and
+            incremental crowding terms of one call agree on the same number.
 
         Returns
         -------
@@ -223,8 +264,9 @@ class NoveltySelector:
         if reference_features is None or len(reference_features) == 0:
             return np.zeros(n, dtype=float)
 
+        sigma = self.resolve_sigma(candidate_features) if sigma is None else sigma
         d2 = _squared_distances(candidate_features, reference_features)
-        return np.exp(-d2 / (2.0 * self.sigma**2)).sum(axis=1)
+        return np.exp(-d2 / (2.0 * sigma**2)).sum(axis=1)
 
     def select(
         self,
@@ -274,8 +316,13 @@ class NoveltySelector:
             None if candidate_energies is None else energies
         )
 
+        # Resolved once so the initial crowding and every incremental update
+        # below agree on the same bandwidth, even when sigma is "median" or
+        # "knn" and would otherwise be recomputed differently each time.
+        sigma = self.resolve_sigma(candidate_features)
+
         # Crowding against the buffer is fixed; each pick adds its own term.
-        crowding = self.crowding(candidate_features, reference_features)
+        crowding = self.crowding(candidate_features, reference_features, sigma=sigma)
 
         chosen: list[int] = []
         available = np.ones(n, dtype=bool)
@@ -293,7 +340,7 @@ class NoveltySelector:
             d2 = _squared_distances(
                 candidate_features, candidate_features[best : best + 1]
             )
-            crowding = crowding + np.exp(-d2[:, 0] / (2.0 * self.sigma**2))
+            crowding = crowding + np.exp(-d2[:, 0] / (2.0 * sigma**2))
 
         if verbose:
             self._report(chosen, n, energies, crowding, candidate_energies, penalty)
@@ -337,24 +384,3 @@ class NoveltySelector:
             f"lambda {penalty:.3f} eV, "
             f"mean residual crowding {residual:.3f}."
         )
-
-
-def _squared_distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Pairwise squared Euclidean distances between two sets of vectors.
-
-    Parameters
-    ----------
-    a : np.ndarray
-        Array of shape ``(n, d)``.
-    b : np.ndarray
-        Array of shape ``(m, d)``.
-
-    Returns
-    -------
-    np.ndarray
-        Squared distances of shape ``(n, m)``, clamped to be non-negative
-        (the expanded form can go slightly negative for coincident vectors).
-    """
-    a2 = np.einsum("ij,ij->i", a, a)[:, None]
-    b2 = np.einsum("ij,ij->i", b, b)[None, :]
-    return np.maximum(a2 + b2 - 2.0 * a @ b.T, 0.0)

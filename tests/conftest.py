@@ -8,6 +8,8 @@ import sys
 import types
 from unittest.mock import MagicMock
 
+import numpy as np
+
 
 def _make_module(name: str, **attrs) -> types.ModuleType:
     """Create a fake module and register all its dot-separated parents."""
@@ -32,6 +34,21 @@ def _make_module(name: str, **attrs) -> types.ModuleType:
 # ---------------------------------------------------------------------------
 # torch stubs
 # ---------------------------------------------------------------------------
+class _FiniteResult:
+    """Stand-in for the tensor `torch.isfinite` returns, supporting `.all()`."""
+
+    def __init__(self, ok: bool) -> None:
+        self._ok = ok
+
+    def all(self) -> bool:
+        return self._ok
+
+
+def _isfinite(x):
+    """NumPy-backed `torch.isfinite`, so the NaN guard is testable on lists."""
+    return _FiniteResult(bool(np.all(np.isfinite(np.asarray(x, dtype=float)))))
+
+
 _torch = _make_module("torch")
 _torch.Tensor = MagicMock
 _torch.tensor = MagicMock()
@@ -40,6 +57,9 @@ _torch.cuda = MagicMock()
 _torch.cuda.is_available = lambda: False
 _torch.norm = MagicMock()
 _torch.profiler = MagicMock()
+_torch.isfinite = _isfinite
+_torch.save = MagicMock()
+_torch.load = MagicMock()
 
 _torch_nn = _make_module("torch.nn")
 _torch_nn.functional = MagicMock()
