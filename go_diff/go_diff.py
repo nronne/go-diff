@@ -111,10 +111,17 @@ class GODiff:
         Keyword arguments forwarded to :func:`agedi.create_dataset`.  Common
         keys: ``mask``, ``confinement``, ``regressor_data``.
     batch_size : int
-        Mini-batch size used to estimate the number of training epochs per
-        iteration.  Default: 32.
+        Currently inert (see ``max_steps_per_loop``).  Default: 32.
     max_steps_per_loop : int
-        Maximum number of training steps per GO-Diff iteration.  Default: 500.
+        Currently inert: kept for backwards-compatible construction, but
+        training length per iteration is controlled entirely by
+        ``training_controller`` (e.g. :class:`~go_diff.controllers.
+        MomentumConsensusStop`) together with the trainer's ``max_time``.
+        The epoch cap this and ``batch_size`` used to compute was applied to
+        ``trainer.fit_loop.max_epochs`` by a line that had been commented
+        out, so both arguments had no effect; the dead computation was
+        removed rather than the arguments, to avoid breaking existing
+        callers. Default: 500.
     seed_structures : list of ase.Atoms or None, optional
         Structures to seed the initial buffer and dataset.  If provided, these are evaluated
         with the calculator and added to ``all_data`` and no sampling is performed on the
@@ -1183,11 +1190,18 @@ class GODiff:
         if current_temperature is not None and len(iteration_data) > 0:
             ess = self.compute_ess(iteration_data)
 
-        # Update temperature based on this iteration's energies
+        # Update temperature based on this iteration's energies. best_so_far
+        # covers all_data (pre-extend) plus this iteration's new structures,
+        # so a reheat-enabled schedule sees whether *this* iteration improved
+        # on everything found before it.
         if iteration_data:
-            self.temperature_schedule.next(
-                [a.get_potential_energy() for a in iteration_data]
+            new_energies = [a.get_potential_energy() for a in iteration_data]
+            prior_energies = [a.get_potential_energy() for a in self.all_data]
+            all_energies_so_far = prior_energies + new_energies
+            best_so_far = (
+                float(min(all_energies_so_far)) if all_energies_so_far else None
             )
+            self.temperature_schedule.next(new_energies, best_so_far=best_so_far)
 
         # Accumulate global dataset
         self.all_data.extend(iteration_data)
@@ -1253,18 +1267,17 @@ class GODiff:
     def train_diffusion_stage(self) -> None:
         """Train the diffusion model on the current replay buffer.
 
-        The number of additional epochs is computed from :attr:`batch_size` and
-        :attr:`max_steps_per_loop` so that training runs for at most
-        *max_steps_per_loop* gradient steps.  The training controller callback
-        may stop training earlier.
+        Training length is controlled entirely by the ``training_controller``
+        callback (e.g. :class:`~go_diff.controllers.MomentumConsensusStop`)
+        together with the trainer's own ``max_time``; there is no separate
+        epoch cap here. ``batch_size``/``max_steps_per_loop`` used to compute
+        one, but the line that applied it to
+        ``trainer.fit_loop.max_epochs`` was dead code (commented out), so the
+        computation had no effect and has been removed. If a hard epoch cap
+        is wanted again, add it back explicitly via ``trainer_config``.
         """
         temperature = self.temperature_schedule.get_temperature()
         print(f"\n=== Training Diffusion Model at T={temperature:.4f} ===")
-
-        steps_per_epoch = max(1, len(self.buffer) // self.batch_size)
-        epochs_to_add = max(1, self.max_steps_per_loop // steps_per_epoch)
-        current_epoch = self.trainer.current_epoch
-        # self.trainer.fit_loop.max_epochs = current_epoch + epochs_to_add
 
         buffer_props = self.get_properties(self.buffer)
 
