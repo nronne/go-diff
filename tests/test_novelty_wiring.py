@@ -157,3 +157,118 @@ def test_exclude_keys_suppresses_guidance_and_reference(captured):
 
     assert "novelty_guidance" not in captured[0]
     assert "novelty_reference" not in captured[0]
+
+
+# ---------------------------------------------------------------------------
+# NoveltyGuidanceSchedule: stagnation-driven target_displacement
+# ---------------------------------------------------------------------------
+
+
+def test_guidance_schedule_starts_off_with_no_data(captured):
+    """No all_data yet -> best_so_far is None -> guidance stays off."""
+    from dataclasses import dataclass
+
+    from go_diff.controllers import NoveltyGuidanceSchedule
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+        target_displacement: float = 0.2
+
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": _Config()},
+        novelty_schedule=NoveltyGuidanceSchedule(patience=1),
+    )
+    gd.buffer = [_make_atoms(-1.0)]
+    gd.all_data = []
+
+    gd.sample()
+
+    assert captured[0]["novelty_guidance"].guidance == 0.0
+
+
+def test_guidance_schedule_escalates_target_displacement_when_stuck(captured):
+    """After enough stagnant calls, guidance switches to auto-calibrated
+    target_displacement rather than a literal guidance float."""
+    from dataclasses import dataclass
+
+    from go_diff.controllers import NoveltyGuidanceSchedule
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+        target_displacement: float = 0.2
+        sigma: float = 0.3
+
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": _Config()},
+        novelty_schedule=NoveltyGuidanceSchedule(patience=1, step=0.2),
+    )
+    gd.buffer = [_make_atoms(-1.0)]
+    gd.all_data = [_make_atoms(-10.0)]
+
+    gd.sample()  # first call at this best_so_far seeds the tracker -> off
+    assert captured[0]["novelty_guidance"].guidance == 0.0
+
+    gd.sample()  # still -10.0, patience=1 -> escalates
+    assert captured[1]["novelty_guidance"].guidance is None
+    assert captured[1]["novelty_guidance"].target_displacement == pytest.approx(0.2)
+    # Other fields survive the replace, and the caller's object is untouched.
+    assert captured[1]["novelty_guidance"].sigma == 0.3
+    assert gd.sample_config["novelty_guidance"].guidance == 5.0
+
+
+def test_guidance_schedule_turns_off_again_once_unstuck(captured):
+    """A new best in all_data resets guidance back off."""
+    from dataclasses import dataclass
+
+    from go_diff.controllers import NoveltyGuidanceSchedule
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+        target_displacement: float = 0.2
+
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": _Config()},
+        novelty_schedule=NoveltyGuidanceSchedule(patience=1, step=0.2),
+    )
+    gd.buffer = [_make_atoms(-1.0)]
+
+    gd.all_data = [_make_atoms(-10.0)]
+    gd.sample()  # seed
+    gd.all_data = [_make_atoms(-10.0)]
+    gd.sample()  # stagnant -> escalates
+    assert captured[1]["novelty_guidance"].guidance is None
+
+    gd.all_data = [_make_atoms(-11.0)]  # a new, better structure was found
+    gd.sample()
+
+    assert captured[2]["novelty_guidance"].guidance == 0.0
+
+
+def test_without_get_target_displacement_only_get_guidance_is_used(captured):
+    """A schedule without get_target_displacement (e.g. NoveltySchedule) must
+    take the old code path unchanged -- this is what makes the new wiring
+    backwards compatible without an isinstance check."""
+    from dataclasses import dataclass
+
+    from go_diff.controllers import NoveltySchedule
+
+    @dataclass
+    class _Config:
+        guidance: float = 5.0
+        target_displacement: float = 0.2
+
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": _Config()},
+        novelty_schedule=NoveltySchedule(max_guidance=1.0, power=1.0),
+    )
+    gd.buffer = [_make_atoms(-1.0)]
+    gd.temperature_schedule.history = [10.0, 2.5]
+    gd.temperature_schedule.temperature = 2.5  # progress = 0.75
+
+    gd.sample()
+
+    assert captured[0]["novelty_guidance"].guidance == pytest.approx(0.75)
+    assert captured[0]["novelty_guidance"].target_displacement == 0.2

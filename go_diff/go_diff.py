@@ -448,6 +448,32 @@ class GODiff:
                     config["novelty_guidance"], guidance=guidance
                 )
 
+                # Stagnation-triggered schedules (NoveltyGuidanceSchedule)
+                # drive target_displacement under auto-calibration instead
+                # of a literal guidance float -- see its docstring for why.
+                # Duck-typed rather than an isinstance check, so a
+                # NoveltySchedule (no such method) is completely unaffected.
+                get_target_displacement = getattr(
+                    self.novelty_schedule, "get_target_displacement", None
+                )
+                if get_target_displacement is not None:
+                    best_so_far = (
+                        float(min(a.get_potential_energy() for a in self.all_data))
+                        if self.all_data
+                        else None
+                    )
+                    target_displacement = get_target_displacement(best_so_far)
+                    if target_displacement is None:
+                        config["novelty_guidance"] = replace(
+                            config["novelty_guidance"], guidance=0.0
+                        )
+                    else:
+                        config["novelty_guidance"] = replace(
+                            config["novelty_guidance"],
+                            guidance=None,
+                            target_displacement=target_displacement,
+                        )
+
         print("sample config:", config)
         atoms_list = sample(self.diffusion, n_samples=n_samples, **config)
 

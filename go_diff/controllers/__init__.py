@@ -8,6 +8,6 @@ from .training import (
 from .sample import SampleController
 from .temperature import TemperatureSchedule
 from .buffer import BufferController
-from .novelty import NoveltySchedule
+from .novelty import NoveltySchedule, NoveltyGuidanceSchedule
 from .selection import NoveltySelector
 from .weighting import NoveltyWeighting
