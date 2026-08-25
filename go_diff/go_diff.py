@@ -193,6 +193,16 @@ class GODiff:
         features carry no information about structural similarity — the same
         reason novelty *guidance* is suppressed there.  ``None`` (the default)
         keeps the plain sample-and-evaluate loop.
+    novelty_archive : NoveltyArchive or None, optional
+        A persistent, deduplicated ``novelty_reference`` set, used instead of
+        the live buffer when ``novelty_guidance`` is configured. The buffer
+        is rebuilt by weighted reservoir sampling every iteration and can
+        lose track of a region it already explored once that region's
+        structures age out — the archive instead keeps every sufficiently
+        distinct structure ever accepted (in the current score model's
+        feature space) and never forgets one. Grown by one iteration's worth
+        of new finds each time :meth:`sample_stage` runs. ``None`` (the
+        default) falls back to the buffer, the original behaviour.
     buffer_filters : list of Filter, optional
         Sequence of callables ``(atoms: Atoms) -> bool`` applied when
         rebuilding the buffer from ``all_data``.  A structure from
@@ -255,6 +265,7 @@ class GODiff:
         training_controller: TrainingController | None = None,
         novelty_schedule: "NoveltySchedule | None" = None,
         novelty_selector: "NoveltySelector | None" = None,
+        novelty_archive: "NoveltyArchive | None" = None,
         buffer_weighting: "NoveltyWeighting | None" = None,
         novelty_in_loss: bool = False,
         sample_config: dict | None = None,
@@ -285,6 +296,11 @@ class GODiff:
         # Optional: oversample a candidate pool and evaluate only the best,
         # most dissimilar members of it.  None keeps the plain loop.
         self.novelty_selector = novelty_selector
+        # Optional: a persistent, deduplicated novelty_reference set that
+        # never forgets a structural family, unlike the buffer (which is
+        # rebuilt by reservoir sampling every iteration).  None falls back
+        # to the buffer, the original default.
+        self.novelty_archive = novelty_archive
         # Optional: density-of-states correction to the buffer's draw
         # weights, and optionally to the training weights too.
         self.buffer_weighting = buffer_weighting
@@ -431,11 +447,18 @@ class GODiff:
         n_samples = requested if n_samples is None else n_samples
 
         # Novelty guidance repels samples from what has already been found.
-        # Default the reference set to the current buffer, and re-supply it on
+        # Default the reference set to novelty_archive when one is
+        # configured (a persistent, deduplicated set that never forgets a
+        # structural family), else the current buffer -- and re-supply it on
         # every call: AGeDi featurises it with the *current* score model, and
         # those features are meaningless across retrainings.
         if config.get("novelty_guidance") is not None:
-            config.setdefault("novelty_reference", self.buffer)
+            default_reference = (
+                self.novelty_archive.get_reference()
+                if self.novelty_archive is not None
+                else self.buffer
+            )
+            config.setdefault("novelty_reference", default_reference)
 
             # Ramp the repulsion up as the run anneals.  dataclasses.replace
             # returns a copy, so the caller's sample_config is never mutated
@@ -932,6 +955,24 @@ class GODiff:
             self.buffer = valid_data
             return
 
+        if self.temperature_schedule.temperature is None:
+            # No calibrated temperature yet -- e.g. a rollback restored the
+            # state saved before iteration 0 ever completed a training
+            # stage (_save_safe_state(iteration=0) captures temperature=None
+            # by construction). There is nothing to weight the pool by in
+            # that case, so fall back to a uniform random subset rather than
+            # crashing on draw_weights -> get_temperature().
+            buffer_size = self.buffer_controller.get_buffer_size()
+            print(
+                "No temperature set yet; drawing a uniform random subset of "
+                f"{buffer_size} from {len(valid_data)} valid structures."
+            )
+            indices = np.random.choice(
+                len(valid_data), size=buffer_size, replace=False
+            )
+            self.buffer = [valid_data[i] for i in indices]
+            return
+
         weights = self.draw_weights(valid_data)
         # Stochastic prioritised sampling: reservoir key trick
         keys = np.random.uniform(size=len(valid_data)) ** (1.0 / weights)
@@ -1231,6 +1272,12 @@ class GODiff:
 
         # Accumulate global dataset
         self.all_data.extend(iteration_data)
+
+        # Grow the persistent novelty archive with this iteration's finds,
+        # if one is configured -- one iteration behind the buffer/all_data,
+        # same as everything else that updates here.
+        if self.novelty_archive is not None and iteration_data:
+            self.novelty_archive.update(iteration_data, self.featurise)
 
         # Adapt buffer size and rebuild buffer
         if self.all_data:

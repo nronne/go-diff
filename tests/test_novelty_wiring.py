@@ -74,6 +74,55 @@ def test_reference_tracks_the_buffer_across_calls(captured):
     assert len(captured[1]["novelty_reference"]) == 2
 
 
+def test_archive_is_supplied_as_novelty_reference_instead_of_buffer(captured):
+    """A configured novelty_archive wins over the live buffer."""
+    from go_diff.controllers import NoveltyArchive
+
+    archive = NoveltyArchive()
+    archive.structures = [_make_atoms(-9.0)]  # pretend it was already grown
+    gd = _make_godiff(
+        sample_config={"novelty_guidance": MagicMock()},
+        novelty_archive=archive,
+    )
+    gd.buffer = [_make_atoms(-1.0), _make_atoms(-2.0)]
+
+    gd.sample()
+
+    assert captured[0]["novelty_reference"] == archive.get_reference()
+    assert captured[0]["novelty_reference"] is not gd.buffer
+
+
+def test_without_an_archive_the_buffer_is_still_used(captured):
+    """No novelty_archive configured -> unchanged, original behaviour."""
+    gd = _make_godiff(sample_config={"novelty_guidance": MagicMock()})
+    gd.buffer = [_make_atoms(-1.0)]
+
+    gd.sample()
+
+    assert captured[0]["novelty_reference"] is gd.buffer
+
+
+def test_explicit_reference_wins_over_the_archive_too(captured):
+    """An explicit novelty_reference in sample_config beats both the buffer
+    and a configured archive."""
+    from go_diff.controllers import NoveltyArchive
+
+    explicit = [_make_atoms(-5.0)]
+    archive = NoveltyArchive()
+    archive.structures = [_make_atoms(-9.0)]
+    gd = _make_godiff(
+        sample_config={
+            "novelty_guidance": MagicMock(),
+            "novelty_reference": explicit,
+        },
+        novelty_archive=archive,
+    )
+
+    gd.sample()
+
+    assert captured[0]["novelty_reference"] is explicit
+
+
 def test_explicit_reference_wins_over_the_buffer(captured):
     """An explicit novelty_reference in sample_config is not overridden."""
     explicit = [_make_atoms(-5.0)]

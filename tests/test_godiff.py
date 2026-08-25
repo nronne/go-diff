@@ -272,6 +272,22 @@ class TestUpdateBuffer:
         gd.update_buffer()
         assert len(gd.buffer) <= 4
 
+    def test_no_temperature_falls_back_to_uniform_subset(self):
+        """A pool larger than the buffer size, with no temperature set yet,
+        must not crash on draw_weights -> get_temperature() -- this is the
+        state _restore_safe_state() leaves things in when a rollback returns
+        to the pre-iteration-0 safe state (temperature=None by construction),
+        and the accumulated pool has since grown past the buffer size."""
+        gd = _make_godiff()
+        gd.temperature_schedule.temperature = None
+        gd.buffer_controller.set_buffer_size(4)
+        gd.all_data = [_make_atoms(-float(i)) for i in range(1, 20)]
+
+        gd.update_buffer()
+
+        assert len(gd.buffer) == 4
+        assert all(a.get_potential_energy() < 0.0 for a in gd.buffer)
+
     def test_buffer_contains_negative_energy_structures(self):
         gd = _make_godiff()
         gd.buffer_controller.set_buffer_size(4)
