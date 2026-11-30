@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -9,6 +10,8 @@ import torch
 from lightning.pytorch.callbacks import Callback
 from torch.nn.functional import cosine_similarity
 from torch_geometric.data import Batch
+
+from go_diff.reporter import default_reporter
 
 
 class MomentumConsensusStop(Callback):
@@ -50,6 +53,7 @@ class MomentumConsensusStop(Callback):
 
         # Optional GODiffLogger for TensorBoard logging
         self._godiff_logger = None
+        self._reporter = default_reporter()
 
     def set_logger(self, logger: Any) -> None:
         """Attach a GODiffLogger so agreement metrics are written to TensorBoard.
@@ -60,6 +64,14 @@ class MomentumConsensusStop(Callback):
             Logger instance to receive per-step metrics.
         """
         self._godiff_logger = logger
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output.
+
+        Falls back to the process-wide default reporter when never called, so
+        the callback stays usable outside a :class:`~go_diff.GODiff` run.
+        """
+        self._reporter = reporter
 
     def on_after_backward(self, trainer: Any, pl_module: Any) -> None:
         """Evaluate momentum–gradient agreement after each backward pass.
@@ -109,8 +121,11 @@ class MomentumConsensusStop(Callback):
         if (self.patience_counter >= self.patience and 
             agreement < (self.drop_factor * self.max_agreement)):
             
-            print(f"\n[Adaptive Stop] Consensus reached. "
-                  f"Peak Agreement: {self.max_agreement:.3f} | Current: {agreement:.3f}")
+            self._reporter.event(
+                "train",
+                f"consensus reached, peak agreement {self.max_agreement:.3f} "
+                f"| current {agreement:.3f}",
+            )
             trainer.should_stop = True
 
         if self._godiff_logger is not None:
@@ -172,6 +187,7 @@ class AdaptiveRefinementStop(Callback):
 
         # Optional GODiffLogger for TensorBoard logging
         self._godiff_logger = None
+        self._reporter = default_reporter()
 
     def set_logger(self, logger: Any) -> None:
         """Attach a GODiffLogger so agreement metrics are written to TensorBoard.
@@ -182,6 +198,10 @@ class AdaptiveRefinementStop(Callback):
             Logger instance to receive per-step metrics.
         """
         self._godiff_logger = logger
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
 
     def on_train_batch_start(
         self,
@@ -224,8 +244,11 @@ class AdaptiveRefinementStop(Callback):
         # 5. Logic: If agreement has significantly dropped from its peak, stop.
         # This means the model has finished learning the "consensus" and is now over-fitting.
         if self.patience_counter >= self.patience and self.ema_agreement < (0.5 * self.max_agreement):
-            print(f"\n[Adaptive Stop] Agreement peaked at {self.max_agreement:.4f} "
-                  f"and dropped to {self.ema_agreement:.4f}. Stopping.")
+            self._reporter.event(
+                "train",
+                f"agreement peaked at {self.max_agreement:.4f}, "
+                f"dropped to {self.ema_agreement:.4f}, stopping",
+            )
             trainer.should_stop = True
             
     def _calculate_split_agreement(
@@ -341,6 +364,17 @@ class FlopsAndTimingCallback(Callback):
         """Attach a GODiffLogger for TensorBoard logging."""
         self._godiff_logger = logger
 
+    @property
+    def cumulative_flops(self) -> float:
+        """Total estimated FLOPs across every training step so far.
+
+        Deliberately **not** reset by :meth:`reset` -- that only restarts the
+        per-iteration profiling window, so this keeps accumulating for the
+        life of the run and is meaningful to surface in a per-iteration
+        summary.
+        """
+        return self._cumulative_flops
+
     def reset(self) -> None:
         """Reset per-iteration profiling counters.
 
@@ -404,4 +438,213 @@ class FlopsAndTimingCallback(Callback):
                 step_flops=step_flops,
                 cumulative_flops=self._cumulative_flops if step_flops is not None else None,
             )
+
+
+# ---------------------------------------------------------------------------
+# Non-finite (NaN / inf) training guard
+# ---------------------------------------------------------------------------
+
+def _is_finite_scalar(value: Any) -> bool:
+    """Return ``True`` when *value* converts to a finite float.
+
+    Values that cannot be converted at all (``None``, an object with no
+    ``__float__``) are reported as finite: this guard exists to catch numbers
+    that have gone bad, not to complain about things it cannot measure.
+    """
+    if value is None:
+        return True
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return True
+
+
+def _extract_loss(outputs: Any) -> Any:
+    """Pull the loss out of a Lightning ``training_step`` return value.
+
+    AGeDi's :meth:`agedi.diffusion.Agedi.training_step` returns a bare tensor,
+    but Lightning also permits a dict with a ``"loss"`` key.  Both are handled.
+    """
+    if isinstance(outputs, dict):
+        return outputs.get("loss")
+    return outputs
+
+
+def model_is_finite(module: Any) -> bool:
+    """Return ``True`` when every parameter and buffer of *module* is finite.
+
+    A backstop for :class:`NaNGuard`: it catches a model that was already
+    poisoned before the guard was watching, or by a code path the guard's
+    hooks do not cover.
+
+    Modules that cannot be introspected (no ``parameters()``, or a mock in a
+    test) are reported as finite — an unmeasurable model is not evidence of a
+    broken one, and :class:`NaNGuard` remains the primary detector.
+    """
+    tensors = []
+    for attr in ("parameters", "buffers"):
+        getter = getattr(module, attr, None)
+        if getter is None:
+            continue
+        try:
+            tensors.extend(list(getter()))
+        except TypeError:
+            return True
+
+    for tensor in tensors:
+        try:
+            if not bool(torch.isfinite(tensor).all()):
+                return False
+        except (TypeError, AttributeError):
+            continue
+    return True
+
+
+class NaNGuard(Callback):
+    """Stop training the moment the loss, gradients or parameters go non-finite.
+
+    Once a diffusion run produces ``nan`` nothing in the default stack notices.
+    :class:`MomentumConsensusStop` computes a cosine similarity that is itself
+    ``nan``, and *both* of its comparisons — ``agreement > max_agreement`` and
+    ``agreement < drop_factor * max_agreement`` — are ``False`` for ``nan``, so
+    its stopping condition can never fire.  ``ReduceLROnPlateau`` sees a
+    ``val_loss`` that never improves and merely decays the learning rate.  The
+    run then trains on garbage until its wall-clock limit expires.
+
+    This callback trips on the first non-finite value it sees, sets
+    ``trainer.should_stop`` and records why.  :class:`~go_diff.GODiff` reads
+    :attr:`triggered` after each training stage and, when it is set, restores
+    the model from the last known-good state and retries the iteration.
+
+    Note that ``trainer.should_stop`` is only honoured at the next batch
+    boundary, so the offending optimiser step still lands and the model is
+    very likely already poisoned.  That is fine — the model is restored from
+    the safe state regardless.  Tripping early is what saves the remaining
+    wall-clock budget.
+
+    Parameters
+    ----------
+    check_gradients : bool
+        Also sweep the gradients before every optimiser step.  This catches a
+        blow-up one step earlier than the loss does, at the cost of one pass
+        over the gradients per step.  Default: ``True``.
+    check_parameters_on_end : bool
+        Sweep the model parameters once when training ends, catching a model
+        that went non-finite without any of the per-step hooks seeing it.
+        Default: ``True``.
+
+    Attributes
+    ----------
+    triggered : bool
+        Whether the guard has tripped during the current training stage.
+    reason : str or None
+        Human-readable description of what went non-finite.
+    global_step_at_trip : int or None
+        ``trainer.global_step`` at the moment the guard tripped.
+    """
+
+    def __init__(
+        self,
+        check_gradients: bool = True,
+        check_parameters_on_end: bool = True,
+    ) -> None:
+        super().__init__()
+        self.check_gradients = check_gradients
+        self.check_parameters_on_end = check_parameters_on_end
+
+        self.triggered: bool = False
+        self.reason: str | None = None
+        self.global_step_at_trip: int | None = None
+        self._reporter = default_reporter()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
+
+    def reset(self) -> None:
+        """Clear the tripped state so the next training stage starts clean."""
+        self.triggered = False
+        self.reason = None
+        self.global_step_at_trip = None
+
+    # ------------------------------------------------------------------
+    # Lightning hooks
+    # ------------------------------------------------------------------
+
+    def on_train_start(self, trainer: Any, pl_module: Any) -> None:
+        """Reset internal state at the start of each GO-Diff training stage."""
+        self.reset()
+
+    def on_train_batch_end(
+        self,
+        trainer: Any,
+        pl_module: Any,
+        outputs: Any,
+        batch: Any,
+        batch_idx: int,
+    ) -> None:
+        """Trip when the training loss for this batch is not finite."""
+        loss = _extract_loss(outputs)
+        if not _is_finite_scalar(loss):
+            self._trip(trainer, f"training loss is {float(loss)}")
+
+    def on_before_optimizer_step(
+        self,
+        trainer: Any,
+        pl_module: Any,
+        optimizer: Any,
+    ) -> None:
+        """Trip when any gradient is not finite, before it reaches the weights."""
+        if not self.check_gradients or self.triggered:
+            return
+
+        for name, param in self._named_parameters(pl_module):
+            grad = getattr(param, "grad", None)
+            if grad is None:
+                continue
+            try:
+                finite = bool(torch.isfinite(grad).all())
+            except (TypeError, AttributeError):
+                continue
+            if not finite:
+                self._trip(trainer, f"non-finite gradient on parameter {name!r}")
+                return
+
+    def on_train_end(self, trainer: Any, pl_module: Any) -> None:
+        """Trip when the trained model carries non-finite parameters."""
+        if not self.check_parameters_on_end or self.triggered:
+            return
+        if not model_is_finite(pl_module):
+            self._trip(trainer, "model parameters are non-finite after training")
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _named_parameters(pl_module: Any):
+        """Yield ``(name, parameter)`` pairs, tolerating modules without them."""
+        getter = getattr(pl_module, "named_parameters", None)
+        if getter is None:
+            return []
+        try:
+            return list(getter())
+        except TypeError:
+            return []
+
+    def _trip(self, trainer: Any, reason: str) -> None:
+        """Record *reason* and ask the trainer to stop."""
+        self.triggered = True
+        self.reason = reason
+        self.global_step_at_trip = getattr(trainer, "global_step", None)
+        self._reporter.warn(
+            "nan-guard",
+            f"{reason} at step {self.global_step_at_trip}, "
+            "stopping this training stage",
+        )
+        trainer.should_stop = True
 

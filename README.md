@@ -79,6 +79,28 @@ godiff = GODiff(
     trainer_config={
         "name": name
     },
+    # Opt-in: relax each sample with the diffusion model's own force-field
+    # regressor (requires AGeDi >= 1.5.0 and force_field=True above) before
+    # it reaches the real calculator. None (the default) leaves this off;
+    # an empty dict turns it on with fmax=0.05, steps=200. batch_size
+    # mirrors the sampling batch size unless set here explicitly.
+    # relax_config={
+    #     "fmax": 0.05,
+    #     "steps": 200,
+    # },
+    # Opt-in: source roughly half of each sampling call's structures from
+    # agedi.inpaint (requires AGeDi >= 1.5.0) by regenerating a small
+    # contiguous patch of a replay-buffer structure, instead of always
+    # generating de novo from noise. None (the default) leaves this off;
+    # an empty dict turns it on with portion=0.5, fraction=0.20,
+    # contiguous=True, and a random t_start in (0.4, 0.8) per call. Falls
+    # back to pure de-novo sampling whenever the buffer is empty (e.g.
+    # iteration 0) or has no eligible parent.
+    # inpaint_config={
+    #     "portion": 0.5,
+    #     "fraction": 0.20,
+    #     "contiguous": True,
+    # },
     min_E=min_E,
     valid_structure_filters=[MinEnergyFilter(-200)],    
 )
@@ -103,6 +125,50 @@ See `scripts/*.py` for the full scripts.
 | `AdaptiveRefinementStop` | Stop criterion based on split-batch gradient agreement EMA |
 | `WeightedPositions` | Boltzmann-weighted position noiser for the diffusion model |
 | `GODiffLogger` | TensorBoard logger (energies, ESS, timing, analysis figures) |
+| `Reporter` | Console output sink every controller and `GODiff.run()` write through |
+
+---
+
+## Run output
+
+`GODiff.run()` writes into the trainer's log directory (`logs/<name>/version_<N>`
+by default; see `trainer_config={"name": ...}` above):
+
+```
+logs/<name>/version_N/
+  progress.md            # markdown table, one row per iteration -- tail this
+  metrics.jsonl          # one JSON object per iteration, for scripted analysis
+  config.yaml            # resolved run configuration, written once at start
+  best.traj              # global-best structure, one frame per iteration
+  all_data.traj          # every evaluated structure, unchanged from before
+  last_good_state.pt     # NaN-guard rollback anchor, unchanged from before
+  final_model.ckpt       # final checkpoint, unchanged from before
+  checkpoints/           # AGeDi's own best_model.ckpt / last_model.ckpt
+  iter_0000/
+    samples.traj         # this iteration's newly evaluated structures
+    buffer.traj          # the replay buffer after this iteration
+    model.ckpt           # written every `checkpoint_every` iterations (default 3)
+    summary.txt          # plain-text twin of the console's end-of-iteration panel
+  iter_0001/ ...
+```
+
+`checkpoint_every` (constructor arg, default `3`) keeps a checkpoint on a
+stride rather than only the most recent few, so you can reload the model at
+any earlier temperature for transferability checks — `metrics.jsonl` records
+each iteration's temperature and a `"checkpoint": true/false` flag, so a kept
+checkpoint's temperature never needs to be decoded from its filename. Pass
+`checkpoint_every=0` or `None` to disable the per-iteration checkpoint
+entirely (AGeDi's own `checkpoints/best_model.ckpt` / `last_model.ckpt` and
+`final_model.ckpt` still cover "the best" and "the last" model).
+
+Console output goes through a single `Reporter` (`go_diff.Reporter`); pass
+`GODiff(..., reporter=Reporter(quiet=True))` to silence it. All output is
+flushed immediately, so it survives a SLURM job being killed mid-iteration.
+
+> **Note:** this per-iteration-directory layout replaced an earlier flat one
+> (`iteration_data_T*.traj`, `buffer_T*.traj`, `diffusion_model_T*.ckpt` directly
+> under the run directory). A script reading those paths from an older run needs
+> updating to the layout above.
 
 ---
 

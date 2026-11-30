@@ -14,7 +14,7 @@ import pytest
 
 from go_diff.controllers.temperature import TemperatureSchedule
 from go_diff.controllers.sample import SampleController
-from go_diff.filter import Filter, MinEnergyFilter, MaxEnergyFilter, MinDistFilter
+from go_diff.filter import Filter, MinEnergyFilter, MaxEnergyFilter, MinDistFilter, ConnectivityFilter
 from go_diff.go_diff import GODiff
 
 
@@ -39,6 +39,9 @@ def _make_godiff(**kwargs) -> GODiff:
         diffusion=MagicMock(),
         temperature_schedule=TemperatureSchedule(k=1.0, fast=0.5, slow=0.9),
         sample_controller=SampleController(initial_N=4, max_N=8, target_ess=2),
+        # The energy-window guard is on by default; these tests exercise other
+        # behaviour on synthetic energy ranges it would otherwise trim.
+        energy_window=None,
     )
     defaults.update(kwargs)
     gd = GODiff(**defaults)
@@ -82,6 +85,77 @@ class TestMinDistFilter:
         bad.calc = SPC(bad, energy=-2.0, forces=np.zeros((2, 3)))
         gd = _make_godiff(after_potential_filters=[MinDistFilter(1.0)])
         result = gd._apply_after_potential_filters([good, bad])
+        assert len(result) == 1
+        assert result[0] is good
+
+
+# ---------------------------------------------------------------------------
+# ConnectivityFilter
+# ---------------------------------------------------------------------------
+
+class TestConnectivityFilter:
+    def test_accepts_a_compact_cluster(self):
+        from ase import Atoms
+        # A small close-packed-ish triangle, well within a 3.5 A bond cutoff.
+        atoms = Atoms("HHH", positions=[[0, 0, 0], [2.7, 0, 0], [1.35, 2.0, 0]])
+        assert ConnectivityFilter(3.5)(atoms) is True
+
+    def test_rejects_a_single_floating_atom(self):
+        from ase import Atoms
+        atoms = Atoms(
+            "HHHH",
+            positions=[[0, 0, 0], [2.7, 0, 0], [1.35, 2.0, 0], [50, 50, 50]],
+        )
+        assert ConnectivityFilter(3.5)(atoms) is False
+
+    def test_rejects_two_separate_fragments_of_equal_size(self):
+        from ase import Atoms
+        atoms = Atoms(
+            "HHHH",
+            positions=[[0, 0, 0], [2.7, 0, 0], [50, 0, 0], [52.7, 0, 0]],
+        )
+        assert ConnectivityFilter(3.5)(atoms) is False
+
+    def test_accepts_a_chain_connected_only_through_intermediates(self):
+        """Connectivity is transitive: A-B-C counts as connected even
+        though A and C are directly too far apart to bond."""
+        from ase import Atoms
+        atoms = Atoms(
+            "HHH",
+            positions=[[0, 0, 0], [3.0, 0, 0], [6.0, 0, 0]],
+        )
+        # A-C direct distance is 6.0 (> cutoff), but A-B and B-C are each 3.0.
+        assert ConnectivityFilter(3.5)(atoms) is True
+
+    def test_single_atom_always_passes(self):
+        from ase import Atoms
+        atoms = Atoms("H", positions=[[0, 0, 0]])
+        assert ConnectivityFilter(3.5)(atoms) is True
+
+    def test_empty_structure_passes(self):
+        from ase import Atoms
+        atoms = Atoms()
+        assert ConnectivityFilter(3.5)(atoms) is True
+
+    def test_boundary_is_exclusive(self):
+        """A pair exactly at the cutoff distance does not count as bonded
+        (matches the strict '<' used for the adjacency test)."""
+        from ase import Atoms
+        atoms = Atoms("HH", positions=[[0, 0, 0], [3.5, 0, 0]])
+        assert ConnectivityFilter(3.5)(atoms) is False
+
+    def test_filters_mixed_structures_via_after_sample(self):
+        from ase import Atoms
+        from ase.calculators.singlepoint import SinglePointCalculator as SPC
+        good = Atoms("HHH", positions=[[0, 0, 0], [2.7, 0, 0], [1.35, 2.0, 0]])
+        good.calc = SPC(good, energy=-1.0, forces=np.zeros((3, 3)))
+        bad = Atoms(
+            "HHHH",
+            positions=[[0, 0, 0], [2.7, 0, 0], [1.35, 2.0, 0], [50, 50, 50]],
+        )
+        bad.calc = SPC(bad, energy=-2.0, forces=np.zeros((4, 3)))
+        gd = _make_godiff(after_sample_filters=[ConnectivityFilter(3.5)])
+        result = gd._apply_after_sample_filters([good, bad])
         assert len(result) == 1
         assert result[0] is good
 
@@ -197,6 +271,22 @@ class TestUpdateBuffer:
         gd.all_data = [_make_atoms(-float(i)) for i in range(1, 20)]
         gd.update_buffer()
         assert len(gd.buffer) <= 4
+
+    def test_no_temperature_falls_back_to_uniform_subset(self):
+        """A pool larger than the buffer size, with no temperature set yet,
+        must not crash on draw_weights -> get_temperature() -- this is the
+        state _restore_safe_state() leaves things in when a rollback returns
+        to the pre-iteration-0 safe state (temperature=None by construction),
+        and the accumulated pool has since grown past the buffer size."""
+        gd = _make_godiff()
+        gd.temperature_schedule.temperature = None
+        gd.buffer_controller.set_buffer_size(4)
+        gd.all_data = [_make_atoms(-float(i)) for i in range(1, 20)]
+
+        gd.update_buffer()
+
+        assert len(gd.buffer) == 4
+        assert all(a.get_potential_energy() < 0.0 for a in gd.buffer)
 
     def test_buffer_contains_negative_energy_structures(self):
         gd = _make_godiff()

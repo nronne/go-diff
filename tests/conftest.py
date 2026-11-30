@@ -8,6 +8,8 @@ import sys
 import types
 from unittest.mock import MagicMock
 
+import numpy as np
+
 
 def _make_module(name: str, **attrs) -> types.ModuleType:
     """Create a fake module and register all its dot-separated parents."""
@@ -32,6 +34,21 @@ def _make_module(name: str, **attrs) -> types.ModuleType:
 # ---------------------------------------------------------------------------
 # torch stubs
 # ---------------------------------------------------------------------------
+class _FiniteResult:
+    """Stand-in for the tensor `torch.isfinite` returns, supporting `.all()`."""
+
+    def __init__(self, ok: bool) -> None:
+        self._ok = ok
+
+    def all(self) -> bool:
+        return self._ok
+
+
+def _isfinite(x):
+    """NumPy-backed `torch.isfinite`, so the NaN guard is testable on lists."""
+    return _FiniteResult(bool(np.all(np.isfinite(np.asarray(x, dtype=float)))))
+
+
 _torch = _make_module("torch")
 _torch.Tensor = MagicMock
 _torch.tensor = MagicMock()
@@ -40,6 +57,9 @@ _torch.cuda = MagicMock()
 _torch.cuda.is_available = lambda: False
 _torch.norm = MagicMock()
 _torch.profiler = MagicMock()
+_torch.isfinite = _isfinite
+_torch.save = MagicMock()
+_torch.load = MagicMock()
 
 _torch_nn = _make_module("torch.nn")
 _torch_nn.functional = MagicMock()
@@ -76,3 +96,15 @@ _agedi.create_dataset = MagicMock()
 _agedi.create_trainer = MagicMock()
 _agedi.train = MagicMock()
 _agedi.sample = MagicMock(return_value=[])
+# Identity by default (relax(diffusion, structures, **kwargs) -> structures),
+# so tests that don't opt into relax_config aren't affected by this stub.
+_agedi.relax = MagicMock(side_effect=lambda diffusion, structures, **kwargs: structures)
+# Mirrors agedi.inpaint's real shape: a list input returns one sub-list of
+# n_samples results per input structure, in input order.
+_agedi.inpaint = MagicMock(
+    side_effect=lambda diffusion, atoms, n_samples=1, **kwargs: (
+        [[a] * n_samples for a in atoms]
+        if isinstance(atoms, (list, tuple))
+        else [atoms] * n_samples
+    )
+)

@@ -12,6 +12,8 @@ dependencies = [
     "numpy",
     "ase",
     "rich-click",
+    "rich",
+    "pyyaml",
     "AGeDi[full] >= 1.0.0",
     "matplotlib",
     "seaborn",

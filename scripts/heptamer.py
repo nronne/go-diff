@@ -65,7 +65,7 @@ godiff = GODiff(
     trainer_config={
         "name": name
     },
-    after_potential_filter=[MinEnergyFilter(min_E)],
+    after_potential_filters=[MinEnergyFilter(min_E)],
 )
 
 # Train the model

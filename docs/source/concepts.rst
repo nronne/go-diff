@@ -70,6 +70,51 @@ An ESS equal to *N* means all structures contribute equally; an ESS of 1
 means a single structure dominates.  The :class:`~go_diff.controllers.SampleController`
 continues sampling until the ESS exceeds a configurable target.
 
+Oversampling and novelty selection
+----------------------------------
+
+Diffusion sampling is cheap next to a DFT-quality calculator, so there is no
+reason to evaluate every structure the model proposes.  Passing a
+:class:`~go_diff.controllers.NoveltySelector` switches each iteration to
+*oversample-then-select*: generate a large candidate pool (1000 structures by
+default, in batches of 256), then hand the calculator only the candidates worth
+the call.  The ESS target is unchanged — this decides *which* structures are
+evaluated, not how many.
+
+Each candidate is scored by an acquisition written entirely in energy units:
+
+.. code-block:: text
+
+   cost_i = Ê_i + λ · Φ_i,   Φ_i = Σ_r exp(-‖f_i - f_r‖² / 2σ²)
+
+where ``Ê`` is the energy predicted by the model's force-field regressor, ``f``
+are unit-norm feature vectors from the score model's backbone — the same
+feature space AGeDi's novelty *guidance* repels in — and ``r`` runs over the
+replay buffer *and* over the picks already made this round.  The cheapest
+candidate is picked, its own Gaussian penalty is added to ``Φ``, and the ranking
+is redone.  This greedy **local penalization** is what keeps a batch from
+collapsing onto one basin: plain top-``k`` ranking would happily return ten
+copies of the same minimum.
+
+Writing the trade-off in eV is deliberate.  The annealing temperature falls by
+orders of magnitude over a run, so an acquisition of the form ``-E/T - λΦ``
+would silently hand the whole decision to the energy term as the run cools —
+switching novelty off exactly when re-proposal of known minima becomes the
+dominant failure mode.  In the form above the temperature cancels out of the
+``argmax``, and ``λ`` states once, for the whole run, how many eV of excess
+energy a coincident duplicate is worth.  Left at ``None`` it is calibrated per
+pool to the interquartile spread of the predicted energies.
+
+Selection is skipped on iteration 0, where the score model is untrained and its
+features say nothing about structural similarity, and it degrades to pure
+farthest-point selection when the model has no regressor to predict energies
+with.
+
+This complements novelty guidance rather than replacing it: guidance pushes
+samples apart while they are being generated, selection discards the duplicates
+guidance failed to separate.  See refs. 4–6 for the batch-selection literature
+this follows.
+
 Adaptive buffer size
 --------------------
 

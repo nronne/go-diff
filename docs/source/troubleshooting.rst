@@ -17,6 +17,28 @@ Sampling pitfalls
   *Fix*: Change ``valid_structure_filters`` to fit the system you are
   investigating.
 
+- **High-energy structures pollute the dataset**
+
+  ``all_data`` is not just an archive: it sets the annealing temperature
+  through ``std(E)``, it is what the ESS is measured on, and — when
+  ``dataset_config`` requests ``regressor_data`` — it is what the force-field
+  regressor trains on.  A handful of blown-up structures skew all three.  Note
+  that ``buffer_filters`` gate only *buffer* membership, so they do not help
+  here.
+
+  *Fix*: ``GODiff`` discards anything more than ``energy_window`` eV above the
+  best energy found so far, 50 eV by default, before it can reach
+  ``all_data``.  "Best so far" means the best energy that was *kept*: the
+  window is applied after ``after_potential_filters``, so a spuriously deep
+  false minimum that ``MinEnergyFilter`` rejects does not become the reference
+  point either.  That ordering matters — a false minimum allowed to set the
+  reference would drop the threshold thousands of eV below anything physical
+  and discard every real structure from then on.  Narrow the window for a tightly-bound system, widen it if the
+  guard is trimming structures you want to keep, or pass ``energy_window=None``
+  to switch it off.  Watch ``iteration/n_discarded_energy_window`` in
+  TensorBoard: a persistently high count means the model is spending calculator
+  calls on structures the run then throws away.
+
 - **ESS target never reached**
 
   If ``SampleController`` keeps sampling until ``max_N`` is hit without
@@ -68,6 +90,29 @@ Training pitfalls
 
   *Fix*: set ``min_steps`` to at least 50–100 steps.  A larger ``patience``
   value also helps.
+
+- **Training produces NaN and the run never recovers**
+
+  Once the loss goes ``nan`` nothing in the default stack notices.
+  ``MomentumConsensusStop`` compares against a ``nan`` agreement, and *every*
+  comparison against ``nan`` is ``False``, so its stopping condition cannot
+  fire.  ``ReduceLROnPlateau`` sees a ``val_loss`` that never improves and
+  merely decays the learning rate.  The run trains on garbage until its
+  wall-clock limit expires.
+
+  *Fix*: ``GODiff`` installs a ``NaNGuard`` callback by default.  It trips on
+  the first non-finite loss, gradient or parameter, stops the stage, and makes
+  :meth:`~go_diff.GODiff.run` restore the model from ``last_good_state.pt`` in
+  the log directory and retry the same iteration — re-annealing from where the
+  failed iteration started.  Evaluated structures are kept across a rollback;
+  only the model and the schedules are rewound.  After ``max_nan_retries``
+  consecutive failures (3 by default) the run restores the last good model and
+  stops cleanly.  ``iteration/nan_rollbacks`` in TensorBoard marks the affected
+  iterations.  Pass ``nan_guard=False`` to disable.
+
+  A recurring NaN usually means the learning rate is too high or the buffer
+  contains a structure with an extreme energy; lowering ``lr`` in
+  ``create_diffusion`` and narrowing ``energy_window`` both help.
 
 - **AdaptiveRefinementStop requires batch size ≥ 4**
 

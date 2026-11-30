@@ -34,6 +34,10 @@ class BufferController:
 
         self.current_buffer_size = initial_buffer_size
 
+        # Target size from the most recent update_buffer_size() call, before
+        # exponential smoothing -- explains *why* the buffer resized.
+        self.last_target_size: int | None = None
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -70,6 +74,7 @@ class BufferController:
 
         ess = self.compute_ess(energies, temperature)
         target_B = int(ess)
+        self.last_target_size = target_B
 
         new_B = (1.0 - self.adaptation_rate) * self.current_buffer_size + self.adaptation_rate * target_B
         self.current_buffer_size = int(np.clip(new_B, self.min_buffer_size, self.max_buffer_size))
