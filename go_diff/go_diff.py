@@ -17,6 +17,7 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.io import write, Trajectory
+from ase.optimize import BFGS, FIRE, LBFGS
 
 # AGeDi
 from agedi import create_dataset, create_trainer, train, sample
@@ -210,6 +211,39 @@ class GODiff:
         parameters and would raise ``TypeError`` if these were forwarded
         blindly.  ``batch_size`` mirrors the triggering :meth:`sample` call,
         as with :attr:`relax_config`.
+    relax_first_iteration : bool
+        Whether :attr:`relax_config`'s force-field relaxation also applies
+        to iteration 0's samples.  Iteration 0 goes to the calculator before
+        the model has trained on this system, so its regressor is either
+        transferred from another run or untrained.  ``False`` skips the
+        relaxation for that iteration only; requires ``relax_config``.
+        Default: ``True``.
+    calculator_relax : dict or None
+        Relax every structure on the target :attr:`calculator` (a local
+        minimisation, like a GA or basin-hopping baseline does) before it
+        enters ``all_data``, instead of evaluating it as a single point.
+        Not to be confused with :attr:`relax_config`, which relaxes on the
+        diffusion model's learned force field; normally paired with
+        ``relax_config=None``.  Keys: ``optimizer`` (``"BFGS"``,
+        ``"LBFGS"`` or ``"FIRE"``; default ``"BFGS"``), ``fmax`` (eV/Å,
+        default ``0.05``) and ``steps`` (default ``200``); unknown keys
+        raise.  One relaxation costs many calculator calls, so
+        ``len(all_data)`` no longer counts them: every structure carries
+        ``info["n_calc_calls"]`` (its own relaxation) and
+        ``info["n_calc_calls_cumulative"]`` (the running total, including
+        structures discarded afterwards).  Relaxations ending in non-finite
+        energy/forces are dropped.  Pair with
+        :class:`~go_diff.filter.ConfinementFilter` for a confined system,
+        since relaxation can move atoms out of the box.  ``None`` (the
+        default) keeps single-point evaluation.
+    weighted_loss : bool
+        Whether the diffusion (score) loss weights each buffer structure by
+        its Boltzmann (or, with ``novelty_in_loss``, density-corrected)
+        weight.  The buffer itself is already drawn by Boltzmann-weighted
+        sampling, so the default applies that factor twice; ``False`` gives
+        every buffer structure weight 1.0, so the score model learns the
+        buffer's own distribution.  The buffer draw, temperature schedule
+        and ESS are unchanged.  Default: ``True``.
     batch_size : int
         Currently inert (see ``max_steps_per_loop``).  Default: 32.
     max_steps_per_loop : int
@@ -386,6 +420,8 @@ class GODiff:
         Device passed to the trainer / sampler.  Default: ``"cuda"``.
     """
 
+    _RELAX_OPTIMIZERS = {"BFGS": BFGS, "LBFGS": LBFGS, "FIRE": FIRE}
+
     def __init__(
         self,
         calculator: Calculator,
@@ -407,6 +443,9 @@ class GODiff:
         trainer_config: dict | None = None,
         relax_config: dict | None = None,
         inpaint_config: dict | None = None,
+        relax_first_iteration: bool = True,
+        calculator_relax: dict | None = None,
+        weighted_loss: bool = True,
         batch_size: int = 32,
         sample_batch_size: int = 16,
         max_steps_per_loop: int = 500,
@@ -506,6 +545,33 @@ class GODiff:
         # iteration by sample_stage and accumulated across every collection
         # round in it -- mirrors _n_guard_discarded's bookkeeping pattern.
         self._n_inpainted: int = 0
+
+        if not relax_first_iteration and not self.relax_enabled:
+            raise ValueError(
+                "relax_first_iteration=False requires relax_config: there is "
+                "no relaxation to skip otherwise."
+            )
+        self.relax_first_iteration: bool = relax_first_iteration
+
+        # Relaxation on the target calculator, see the class docstring.
+        self.calculator_relax: dict | None = None
+        if calculator_relax is not None:
+            options = dict(calculator_relax)
+            optimizer = options.pop("optimizer", "BFGS")
+            if optimizer not in self._RELAX_OPTIMIZERS:
+                raise ValueError(
+                    f"unknown optimizer {optimizer!r}; expected one of "
+                    f"{sorted(self._RELAX_OPTIMIZERS)}"
+                )
+            fmax = float(options.pop("fmax", 0.05))
+            steps = int(options.pop("steps", 200))
+            if options:
+                raise TypeError(f"unknown calculator_relax keys: {sorted(options)}")
+            self.calculator_relax = dict(optimizer=optimizer, fmax=fmax, steps=steps)
+        # Running total of calculator calls made by calculator relaxation.
+        self.n_calc_calls: int = 0
+
+        self.weighted_loss: bool = weighted_loss
 
         self.batch_size: int = batch_size
         self.sample_batch_size: int = sample_batch_size
@@ -1048,8 +1114,13 @@ class GODiff:
         Returns
         -------
         list of ase.Atoms
-            The same structures with updated calculators.
+            The same structures with updated calculators -- or, with
+            :attr:`calculator_relax` set, the relaxed structures that ended
+            with finite energy and forces (see :meth:`_evaluate_relaxed`).
         """
+        if self.calculator_relax is not None:
+            return self._evaluate_relaxed(atoms_list, iteration)
+
         for atoms in atoms_list:
             atoms.calc = self.calculator
             e = atoms.get_potential_energy()
@@ -1059,6 +1130,67 @@ class GODiff:
                 atoms.calc.name = f"Iteration{iteration}"
 
         return atoms_list
+
+    def _evaluate_relaxed(
+        self,
+        atoms_list: list[Atoms],
+        iteration: int | None = None,
+    ) -> list[Atoms]:
+        """Relax each structure on :attr:`calculator`, then store it as a single point.
+
+        A template's ``FixAtoms`` constraint (applied by :meth:`sample`) is
+        respected by the optimizer, so the slab stays put. A relaxation that
+        ends with non-finite energy/forces, or whose optimizer breaks down on
+        them, is dropped -- it still counts towards :attr:`n_calc_calls`.
+        """
+        optimizer_cls = self._RELAX_OPTIMIZERS[self.calculator_relax["optimizer"]]
+        fmax = self.calculator_relax["fmax"]
+        steps = self.calculator_relax["steps"]
+
+        kept: list[Atoms] = []
+        n_dropped = 0
+        n_unconverged = 0
+        calls_before = self.n_calc_calls
+
+        for atoms in atoms_list:
+            atoms.calc = self.calculator
+            opt = None
+            try:
+                e_unrelaxed = atoms.get_potential_energy()
+                opt = optimizer_cls(atoms, logfile=None)
+                converged = bool(opt.run(fmax=fmax, steps=steps))
+                e = atoms.get_potential_energy()
+                f = atoms.get_forces(apply_constraint=False)
+            except np.linalg.LinAlgError:
+                # BFGS's Hessian update on NaN/inf forces.
+                e, f, converged = np.nan, None, False
+            finally:
+                # Initial call plus one per optimizer step.
+                n_calls = 1 + (opt.nsteps if opt is not None else 0)
+                self.n_calc_calls += n_calls
+
+            if f is None or not (np.isfinite(e) and np.isfinite(f).all()):
+                n_dropped += 1
+                continue
+
+            n_unconverged += not converged
+            atoms.calc = SPC(atoms, energy=e, forces=f)
+            if iteration is not None:
+                atoms.calc.name = f"Iteration{iteration}"
+            atoms.info.update(
+                E_unrelaxed=float(e_unrelaxed),
+                relax_converged=converged,
+                n_calc_calls=n_calls,
+                n_calc_calls_cumulative=self.n_calc_calls,
+            )
+            kept.append(atoms)
+
+        self.reporter.event(
+            "relax",
+            f"{len(atoms_list)} relaxed on calculator, {self.n_calc_calls - calls_before} calls "
+            f"({self.n_calc_calls} total), {n_unconverged} unconverged, {n_dropped} dropped non-finite",
+        )
+        return kept
 
     # ------------------------------------------------------------------
     # Candidate featurisation & energy prediction
@@ -1336,8 +1468,19 @@ class GODiff:
         -------
         list of dict
             Each dict contains ``'weight'`` (float), ``'energy'`` (float),
-            and ``'forces'`` (np.ndarray).
+            and ``'forces'`` (np.ndarray).  With :attr:`weighted_loss` off,
+            every weight is 1.0.
         """
+        if not self.weighted_loss:
+            return [
+                {
+                    "weight": 1.0,
+                    "energy": float(atoms.get_potential_energy()),
+                    "forces": atoms.get_forces(apply_constraint=False),
+                }
+                for atoms in atoms_list
+            ]
+
         energies = np.array(
             [atoms.get_potential_energy() for atoms in atoms_list]
         )
@@ -1820,6 +1963,27 @@ class GODiff:
         logdir: Path,
         exclude_sample_keys: set[str] | None = None,
     ) -> dict:
+        """Run one sampling-and-evaluation stage (see :meth:`_sample_stage`).
+
+        With :attr:`relax_first_iteration` off, the force-field relaxation is
+        disabled for the duration of iteration 0's stage and nothing else.
+        """
+        if iteration != 0 or self.relax_first_iteration or not self.relax_enabled:
+            return self._sample_stage(iteration, data_writer, logdir, exclude_sample_keys)
+        self.reporter.event("relax", "iteration 0: force-field relaxation skipped (relax_first_iteration=False)")
+        self.relax_enabled = False
+        try:
+            return self._sample_stage(iteration, data_writer, logdir, exclude_sample_keys)
+        finally:
+            self.relax_enabled = True
+
+    def _sample_stage(
+        self,
+        iteration: int,
+        data_writer: object,
+        logdir: Path,
+        exclude_sample_keys: set[str] | None = None,
+    ) -> dict:
         """Run one sampling-and-evaluation stage.
 
         Collects structures until :attr:`sample_controller` is satisfied —
@@ -2209,6 +2373,9 @@ class GODiff:
             trainer_config=dict(self.trainer_config),
             relax_config=dict(self.relax_config) if self.relax_enabled else None,
             inpaint_config=dict(self.inpaint_config) if self.inpaint_enabled else None,
+            relax_first_iteration=self.relax_first_iteration,
+            calculator_relax=dict(self.calculator_relax) if self.calculator_relax is not None else None,
+            weighted_loss=self.weighted_loss,
             sample_batch_size=self.sample_batch_size,
             checkpoint_every=self.checkpoint_every,
             energy_window=(

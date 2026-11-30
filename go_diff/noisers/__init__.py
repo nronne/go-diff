@@ -1,1 +1,6 @@
-from .weighted_pos import WeightedPositions, WeightedConfinedCellPositions, WeightedCellPositions
+from .weighted_pos import (
+    WeightedPositions,
+    WeightedConfinedCellPositions,
+    WeightedCellPositions,
+    zero_com_project,
+)

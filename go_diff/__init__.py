@@ -6,6 +6,8 @@ from .filter import (
     MinEnergyFilter,
     MaxEnergyFilter,
     MinDistFilter,
+    PeriodicMinDistFilter,
+    ConfinementFilter,
     ConnectivityFilter,
     FiniteFilter,
     EnergyWindowFilter,

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Sequence, runtime_checkable
 
 import numpy as np
 from ase import Atoms
+from ase.data import covalent_radii
+from ase.geometry import get_distances
 
 @runtime_checkable
 class Filter(Protocol):
@@ -98,6 +100,82 @@ class MinDistFilter:
         )
         np.fill_diagonal(dists, np.inf)
         return float(np.min(dists)) >= self.min_dist
+
+
+class PeriodicMinDistFilter:
+    """Keep only structures whose mobile atoms aren't too close to any other atom.
+
+    Unlike :class:`MinDistFilter`, distances use the minimum-image
+    convention, so an overlap across a periodic boundary is caught too.
+    Only pairs involving a mobile atom are checked; a fixed template's own
+    distances never change.
+
+    Useful twice in a periodic search: as an ``after_sample_filters`` entry
+    with an absolute ``min_dist`` (dropping samples too overlapped to evaluate
+    sensibly), and as an ``after_potential_filters`` entry with
+    ``covalent_ratio`` (dropping collapsed geometries a machine-learned
+    potential scores as false minima -- e.g. Pt-Pt pairs at 0.7 Å scored
+    tens of eV below the real global minimum).
+
+    Parameters
+    ----------
+    n_template : int
+        Number of leading template atoms, which are only checked against
+        mobile atoms, not against each other.
+    min_dist : float, optional
+        Minimum allowed distance (Å), the same for every element pair.
+    covalent_ratio : float, optional
+        Minimum allowed distance as a fraction of the pair's summed covalent
+        radii (:data:`ase.data.covalent_radii`) -- element-aware, so one
+        value works for Pt-Pt and O-O or C-H alike. Exactly one of
+        ``min_dist``/``covalent_ratio`` must be given.
+    """
+
+    def __init__(self, n_template: int, min_dist: float | None = None, covalent_ratio: float | None = None) -> None:
+        if (min_dist is None) == (covalent_ratio is None):
+            raise ValueError("give exactly one of min_dist and covalent_ratio")
+        self.n_template = n_template
+        self.min_dist = min_dist
+        self.covalent_ratio = covalent_ratio
+
+    def __call__(self, atoms: Atoms) -> bool:
+        n_mobile = len(atoms) - self.n_template
+        if n_mobile <= 0:
+            return True
+        _, dists = get_distances(atoms.positions[self.n_template :], atoms.positions, cell=atoms.cell, pbc=atoms.pbc)
+        dists[np.arange(n_mobile), np.arange(self.n_template, len(atoms))] = np.inf
+        if self.min_dist is not None:
+            return bool(dists.min() >= self.min_dist)
+        radii = covalent_radii[atoms.numbers]
+        limits = self.covalent_ratio * (radii[self.n_template :, None] + radii[None, :])
+        return bool(np.all(dists >= limits))
+
+
+class ConfinementFilter:
+    """Keep only structures whose mobile atoms lie inside ``[z_min, z_max]``.
+
+    A local relaxation on the calculator (see ``GODiff(calculator_relax=...)``)
+    moves atoms freely, unlike the diffusion model's confined sampling, so a
+    relaxed structure can leave the box the model is trained on -- and then
+    fail :func:`agedi.create_dataset`'s confinement check. Use as an
+    ``after_potential_filters`` entry.
+
+    Parameters
+    ----------
+    confinement_z : sequence of two floats
+        Absolute ``[z_min, z_max]`` in Å, as passed to
+        ``sample_config["confinement"]``.
+    n_template : int
+        Number of leading template atoms, excluded from the check.
+    """
+
+    def __init__(self, confinement_z: Sequence[float], n_template: int) -> None:
+        self.z_min, self.z_max = (float(z) for z in confinement_z)
+        self.n_template = n_template
+
+    def __call__(self, atoms: Atoms) -> bool:
+        z = atoms.positions[self.n_template :, 2]
+        return bool(np.all((z >= self.z_min) & (z <= self.z_max)))
 
 
 class ConnectivityFilter:

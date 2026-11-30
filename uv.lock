@@ -21,7 +21,7 @@ wheels = [
 
 [[package]]
 name = "agedi"
-version = "1.0.1"
+version = "1.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ase" },
@@ -34,9 +34,9 @@ dependencies = [
     { name = "torch-ema" },
     { name = "torch-geometric" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7e/05/c9aa2a2e27c1634a54074ecd50d53543770dfb0ee78ababb2f646018ac14/agedi-1.0.1.tar.gz", hash = "sha256:fd2b91c646ffd94d033fffe4b1ba4ee954445664fbac9b9bc53545ff7cba9ac8", size = 4001182 }
+sdist = { url = "https://files.pythonhosted.org/packages/2c/e0/e0073e93e2d1b4d092258bba67b44a2de244a66fb97d053c2cbc6986a52e/agedi-1.5.0.tar.gz", hash = "sha256:369335096ea68119911f77a31b9101fe2094382ff6a0981954b90cbba4e11020", size = 4154885 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/91/0f70ed68cb67efd955d9240345de634e7934a7c7e39f5bc27be405c2120f/agedi-1.0.1-py3-none-any.whl", hash = "sha256:1b5e06fa21fa4203082ef85a506b4f4267ea9896ddbfe47b5d9843c62c7438c7", size = 131317 },
+    { url = "https://files.pythonhosted.org/packages/82/35/9101b367a2a12e6b1e7dd66c026d6e24ed0e7ff8fa150c5a45ed8983f55c/agedi-1.5.0-py3-none-any.whl", hash = "sha256:3cf2d94d9e1024de20d3fc2934c1106f3f54583f8160d3a5e4a2e258c4177acb", size = 231017 },
 ]
 
 [package.optional-dependencies]
@@ -802,7 +802,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agedi", extras = ["full"], specifier = ">=1.0.0" },
+    { name = "agedi", extras = ["full"], specifier = ">=1.5.0" },
     { name = "ase" },
     { name = "lightning" },
     { name = "matplotlib" },

@@ -14,7 +14,7 @@ dependencies = [
     "rich-click",
     "rich",
     "pyyaml",
-    "AGeDi[full] >= 1.0.0",
+    "AGeDi[full] >= 1.5.0",
     "matplotlib",
     "seaborn",
     "pandas",
