@@ -11,4 +11,5 @@ from .buffer import BufferController
 from .novelty import NoveltySchedule, NoveltyGuidanceSchedule
 from .archive import NoveltyArchive
 from .selection import NoveltySelector
-from .weighting import NoveltyWeighting
+from .weighting import NoveltyWeighting, BufferWeightingSchedule, BufferEvictionSchedule
+from .forcefield import ForcefieldGuidanceSchedule

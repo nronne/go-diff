@@ -398,7 +398,12 @@ class TestRunRollback:
         assert len(gd.temperature_schedule.history) == 3
 
     def test_a_poisoned_stage_writes_no_checkpoint(self, run_harness):
-        gd, state, trainer = run_harness(nan_iterations={0})
+        # checkpoint_every=1 so every successful iteration writes one --
+        # otherwise the checkpoint_every=3 default would already skip
+        # iteration 1 on its own stride and this test would not isolate
+        # "poisoned stages write no checkpoint" from "off-stride iterations
+        # write no checkpoint".
+        gd, state, trainer = run_harness(nan_iterations={0}, checkpoint_every=1)
         gd.run(max_iterations=2)
         # Two successful stages plus the final model; the failed stage is absent.
         assert len(trainer.checkpoints) == 3

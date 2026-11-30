@@ -11,6 +11,8 @@ from lightning.pytorch.callbacks import Callback
 from torch.nn.functional import cosine_similarity
 from torch_geometric.data import Batch
 
+from go_diff.reporter import default_reporter
+
 
 class MomentumConsensusStop(Callback):
     """Stop training when gradient momentum and current gradient diverge.
@@ -51,6 +53,7 @@ class MomentumConsensusStop(Callback):
 
         # Optional GODiffLogger for TensorBoard logging
         self._godiff_logger = None
+        self._reporter = default_reporter()
 
     def set_logger(self, logger: Any) -> None:
         """Attach a GODiffLogger so agreement metrics are written to TensorBoard.
@@ -61,6 +64,14 @@ class MomentumConsensusStop(Callback):
             Logger instance to receive per-step metrics.
         """
         self._godiff_logger = logger
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output.
+
+        Falls back to the process-wide default reporter when never called, so
+        the callback stays usable outside a :class:`~go_diff.GODiff` run.
+        """
+        self._reporter = reporter
 
     def on_after_backward(self, trainer: Any, pl_module: Any) -> None:
         """Evaluate momentum–gradient agreement after each backward pass.
@@ -110,8 +121,11 @@ class MomentumConsensusStop(Callback):
         if (self.patience_counter >= self.patience and 
             agreement < (self.drop_factor * self.max_agreement)):
             
-            print(f"\n[Adaptive Stop] Consensus reached. "
-                  f"Peak Agreement: {self.max_agreement:.3f} | Current: {agreement:.3f}")
+            self._reporter.event(
+                "train",
+                f"consensus reached, peak agreement {self.max_agreement:.3f} "
+                f"| current {agreement:.3f}",
+            )
             trainer.should_stop = True
 
         if self._godiff_logger is not None:
@@ -173,6 +187,7 @@ class AdaptiveRefinementStop(Callback):
 
         # Optional GODiffLogger for TensorBoard logging
         self._godiff_logger = None
+        self._reporter = default_reporter()
 
     def set_logger(self, logger: Any) -> None:
         """Attach a GODiffLogger so agreement metrics are written to TensorBoard.
@@ -183,6 +198,10 @@ class AdaptiveRefinementStop(Callback):
             Logger instance to receive per-step metrics.
         """
         self._godiff_logger = logger
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
 
     def on_train_batch_start(
         self,
@@ -225,8 +244,11 @@ class AdaptiveRefinementStop(Callback):
         # 5. Logic: If agreement has significantly dropped from its peak, stop.
         # This means the model has finished learning the "consensus" and is now over-fitting.
         if self.patience_counter >= self.patience and self.ema_agreement < (0.5 * self.max_agreement):
-            print(f"\n[Adaptive Stop] Agreement peaked at {self.max_agreement:.4f} "
-                  f"and dropped to {self.ema_agreement:.4f}. Stopping.")
+            self._reporter.event(
+                "train",
+                f"agreement peaked at {self.max_agreement:.4f}, "
+                f"dropped to {self.ema_agreement:.4f}, stopping",
+            )
             trainer.should_stop = True
             
     def _calculate_split_agreement(
@@ -341,6 +363,17 @@ class FlopsAndTimingCallback(Callback):
     def set_logger(self, logger) -> None:
         """Attach a GODiffLogger for TensorBoard logging."""
         self._godiff_logger = logger
+
+    @property
+    def cumulative_flops(self) -> float:
+        """Total estimated FLOPs across every training step so far.
+
+        Deliberately **not** reset by :meth:`reset` -- that only restarts the
+        per-iteration profiling window, so this keeps accumulating for the
+        life of the run and is meaningful to surface in a per-iteration
+        summary.
+        """
+        return self._cumulative_flops
 
     def reset(self) -> None:
         """Reset per-iteration profiling counters.
@@ -522,10 +555,15 @@ class NaNGuard(Callback):
         self.triggered: bool = False
         self.reason: str | None = None
         self.global_step_at_trip: int | None = None
+        self._reporter = default_reporter()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def set_reporter(self, reporter: Any) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
 
     def reset(self) -> None:
         """Clear the tripped state so the next training stage starts clean."""
@@ -603,9 +641,10 @@ class NaNGuard(Callback):
         self.triggered = True
         self.reason = reason
         self.global_step_at_trip = getattr(trainer, "global_step", None)
-        print(
-            f"\n[NaN Guard] {reason} at step {self.global_step_at_trip}. "
-            "Stopping this training stage."
+        self._reporter.warn(
+            "nan-guard",
+            f"{reason} at step {self.global_step_at_trip}, "
+            "stopping this training stage",
         )
         trainer.should_stop = True
 

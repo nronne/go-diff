@@ -30,6 +30,8 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import ArrayLike
 
+from go_diff.reporter import default_reporter
+
 from .geometry import _squared_distances, resolve_sigma
 
 
@@ -107,6 +109,20 @@ class NoveltySelector:
         selects on novelty alone.  Has no effect when the diffusion model has
         no regressor, in which case novelty-only selection is used regardless.
         Default: ``True``.
+    symmetry_weight : float
+        Weight, in eV, on a candidate's *internal* disorder -- how spread
+        out its own atoms' per-atom features are around their own mean (see
+        :meth:`disorder`).  Low spread means many atoms sit in near-identical
+        local environments, a proxy for structural symmetry/order; high
+        spread means every atom's environment looks different.  Added to
+        the cost :meth:`select` minimises, so a **lower** disorder score is
+        preferred at higher ``symmetry_weight`` -- unlike ``energy_penalty``
+        and crowding, which push *away* from what is already known with no
+        notion of structural quality, this is a direct, physically-motivated
+        preference for candidates that already look like an ordered
+        structure, not just a novel one. ``0.0`` (the default) disables it;
+        also a no-op whenever :meth:`select` is not given
+        ``candidate_atom_features``, since there is nothing to score.
     pool : str
         Feature pooling mode forwarded to
         :func:`agedi.diffusion.novelty.structure_features`: ``"mean"``
@@ -142,6 +158,7 @@ class NoveltySelector:
         sigma_k: int = 5,
         energy_penalty: float | None = None,
         use_predicted_energy: bool = True,
+        symmetry_weight: float = 0.0,
         pool: str = "mean",
         cutoff: float | None = None,
         feature_batch_size: int = 64,
@@ -166,6 +183,10 @@ class NoveltySelector:
             raise ValueError(
                 f"energy_penalty must be >= 0 or None, got {energy_penalty}"
             )
+        if symmetry_weight < 0.0:
+            raise ValueError(
+                f"symmetry_weight must be >= 0, got {symmetry_weight}"
+            )
         if pool not in ("mean", "sum"):
             raise ValueError(f"pool must be 'mean' or 'sum', got {pool!r}")
         if max_refills < 0:
@@ -176,15 +197,30 @@ class NoveltySelector:
         self.sigma = sigma
         self.sigma_k = sigma_k
         self.energy_penalty = energy_penalty
+        self.symmetry_weight = symmetry_weight
         self.use_predicted_energy = use_predicted_energy
         self.pool = pool
         self.cutoff = cutoff
         self.feature_batch_size = feature_batch_size
         self.max_refills = max_refills
 
+        # Resolved values from the most recent select() call, for callers
+        # (the per-iteration summary, the logger) that want them without
+        # recomputing.  None until select() has run once.
+        self.last_penalty: float | None = None
+        self.last_sigma: float | None = None
+        self.last_residual_crowding: float | None = None
+        self.last_disorder_mean: float | None = None
+
+        self._reporter = default_reporter()
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def set_reporter(self, reporter) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
 
     def resolve_penalty(self, candidate_energies: ArrayLike | None) -> float:
         """Return :math:`\\lambda` in eV for a pool of predicted energies.
@@ -268,12 +304,51 @@ class NoveltySelector:
         d2 = _squared_distances(candidate_features, reference_features)
         return np.exp(-d2 / (2.0 * sigma**2)).sum(axis=1)
 
+    def disorder(self, candidate_atom_features: list[np.ndarray]) -> np.ndarray:
+        """How spread out each candidate's own atoms are from each other,
+        in feature space.
+
+        For each candidate, computes the mean squared distance of its
+        atoms' per-atom feature vectors from their own centroid --
+        :math:`\\frac{1}{N}\\sum_i \\lVert f_i - \\bar f \\rVert^2`. This is
+        the same quantity as the mean pairwise squared distance among the
+        structure's own atoms (up to a factor of 2), computed the cheap,
+        :math:`O(N)` way rather than :math:`O(N^2)`.
+
+        Low disorder means the structure's atoms mostly sit in similar
+        local environments -- a proxy for local symmetry/order, since a
+        highly symmetric packing puts many atoms in equivalent positions.
+        High disorder means every atom's environment looks different.
+
+        Parameters
+        ----------
+        candidate_atom_features : list of np.ndarray
+            One array per candidate, each of shape ``(n_atoms_i,
+            n_features)`` -- typically from
+            :meth:`~go_diff.go_diff.GODiff.featurise_per_atom`. Structures
+            with fewer than 2 atoms score ``0.0`` (nothing to disagree
+            with itself).
+
+        Returns
+        -------
+        np.ndarray of float, shape ``(len(candidate_atom_features),)``
+        """
+        scores = np.empty(len(candidate_atom_features), dtype=float)
+        for i, atoms_f in enumerate(candidate_atom_features):
+            if atoms_f.shape[0] < 2:
+                scores[i] = 0.0
+                continue
+            centroid = atoms_f.mean(axis=0, keepdims=True)
+            scores[i] = float(np.mean(np.sum((atoms_f - centroid) ** 2, axis=-1)))
+        return scores
+
     def select(
         self,
         candidate_features: np.ndarray,
         k: int,
         reference_features: np.ndarray | None = None,
         candidate_energies: ArrayLike | None = None,
+        candidate_atom_features: list[np.ndarray] | None = None,
         verbose: bool = True,
     ) -> list[int]:
         """Greedily pick *k* low-energy, mutually-dissimilar candidates.
@@ -291,6 +366,13 @@ class NoveltySelector:
         candidate_energies : array-like of float or None
             Predicted energies, one per candidate.  ``None`` selects on
             crowding alone.
+        candidate_atom_features : list of np.ndarray or None
+            One per-atom feature array per candidate (see :meth:`disorder`),
+            typically from
+            :meth:`~go_diff.go_diff.GODiff.featurise_per_atom`. Only used
+            when :attr:`symmetry_weight` is positive; ``None`` (the
+            default) leaves the symmetry term off regardless of
+            :attr:`symmetry_weight`, since there is nothing to score.
         verbose : bool
             Print a one-line summary of the selection.  Default: ``True``.
 
@@ -315,20 +397,31 @@ class NoveltySelector:
         penalty = self.resolve_penalty(
             None if candidate_energies is None else energies
         )
+        self.last_penalty = penalty
 
         # Resolved once so the initial crowding and every incremental update
         # below agree on the same bandwidth, even when sigma is "median" or
         # "knn" and would otherwise be recomputed differently each time.
         sigma = self.resolve_sigma(candidate_features)
+        self.last_sigma = sigma
 
         # Crowding against the buffer is fixed; each pick adds its own term.
         crowding = self.crowding(candidate_features, reference_features, sigma=sigma)
+
+        # A candidate's own internal disorder never changes as picks are
+        # made -- unlike crowding, it is not a property of the batch being
+        # assembled, so it is computed once and left alone.
+        if self.symmetry_weight > 0.0 and candidate_atom_features is not None:
+            disorder = self.disorder(candidate_atom_features)
+        else:
+            disorder = np.zeros(n, dtype=float)
+        self.last_disorder_mean = float(np.mean(disorder)) if disorder.any() else None
 
         chosen: list[int] = []
         available = np.ones(n, dtype=bool)
 
         for _ in range(k):
-            cost = energies + penalty * crowding
+            cost = energies + penalty * crowding + self.symmetry_weight * disorder
             cost = np.where(available, cost, np.inf)
             best = int(np.argmin(cost))
 
@@ -369,18 +462,19 @@ class NoveltySelector:
         # Subtract the self-kernel so the number reads as "overlap with
         # everything else", zero for a perfectly spread batch.
         residual = float(np.mean(crowding[chosen])) - 1.0
+        self.last_residual_crowding = residual
         if candidate_energies is None:
-            print(
-                f"Novelty selection: {len(chosen)}/{n_pool} candidates, "
-                f"no predicted energies, mean residual crowding {residual:.3f}."
+            self._reporter.event(
+                "select",
+                f"{len(chosen)}/{n_pool} candidates, no predicted energies, "
+                f"residual crowding {residual:.3f}",
             )
             return
 
-        print(
-            f"Novelty selection: {len(chosen)}/{n_pool} candidates, "
-            f"predicted E {np.min(energies[chosen]):.3f} to "
-            f"{np.max(energies[chosen]):.3f} eV "
+        self._reporter.event(
+            "select",
+            f"{len(chosen)}/{n_pool} candidates, "
+            f"E {np.min(energies[chosen]):.3f}..{np.max(energies[chosen]):.3f} eV "
             f"(pool best {np.min(energies):.3f} eV), "
-            f"lambda {penalty:.3f} eV, "
-            f"mean residual crowding {residual:.3f}."
+            f"lambda {penalty:.3f} eV, residual crowding {residual:.3f}",
         )

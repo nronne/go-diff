@@ -1,1 +1,1 @@
-from .weighted_pos import WeightedPositions, WeightedConfinedCellPositions
+from .weighted_pos import WeightedPositions, WeightedConfinedCellPositions, WeightedCellPositions

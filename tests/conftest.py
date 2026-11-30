@@ -96,3 +96,15 @@ _agedi.create_dataset = MagicMock()
 _agedi.create_trainer = MagicMock()
 _agedi.train = MagicMock()
 _agedi.sample = MagicMock(return_value=[])
+# Identity by default (relax(diffusion, structures, **kwargs) -> structures),
+# so tests that don't opt into relax_config aren't affected by this stub.
+_agedi.relax = MagicMock(side_effect=lambda diffusion, structures, **kwargs: structures)
+# Mirrors agedi.inpaint's real shape: a list input returns one sub-list of
+# n_samples results per input structure, in input order.
+_agedi.inpaint = MagicMock(
+    side_effect=lambda diffusion, atoms, n_samples=1, **kwargs: (
+        [[a] * n_samples for a in atoms]
+        if isinstance(atoms, (list, tuple))
+        else [atoms] * n_samples
+    )
+)

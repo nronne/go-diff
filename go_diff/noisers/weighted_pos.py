@@ -1,5 +1,5 @@
 import torch
-from agedi.diffusion.noisers import ConfinedCellPositions, Positions
+from agedi.diffusion.noisers import CellPositions, ConfinedCellPositions, Positions
 from agedi.data import AtomsGraph
 
 
@@ -43,6 +43,17 @@ class _WeightedLossMixin:
 
 class WeightedConfinedCellPositions(_WeightedLossMixin, ConfinedCellPositions):
     """Boltzmann-weighted variant of :class:`agedi.diffusion.noisers.ConfinedCellPositions`.
+
+    Assumes that the batch has a ``weight`` attribute.
+    """
+    pass
+
+
+class WeightedCellPositions(_WeightedLossMixin, CellPositions):
+    """Boltzmann-weighted variant of :class:`agedi.diffusion.noisers.CellPositions`.
+
+    Unconfined, unlike :class:`WeightedConfinedCellPositions` -- for a fully
+    periodic system with no z-confinement (e.g. a bulk crystal).
 
     Assumes that the batch has a ``weight`` attribute.
     """

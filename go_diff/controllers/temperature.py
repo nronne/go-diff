@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import ArrayLike
 
+from go_diff.reporter import default_reporter
+
 
 class TemperatureSchedule:
     """Adaptive temperature schedule for Boltzmann-weighted diffusion training.
@@ -88,9 +90,25 @@ class TemperatureSchedule:
         self._best_so_far: float | None = None
         self._stagnant_iterations: int = 0
 
+        # Heat capacity from the most recent next() call, for callers (the
+        # per-iteration summary, the logger) that want it without
+        # recomputing it themselves. None until next() has updated once.
+        self.last_heat_capacity: float | None = None
+
+        self._reporter = default_reporter()
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def set_reporter(self, reporter) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
+
+    @property
+    def stagnant_iterations(self) -> int:
+        """Consecutive :py:meth:`next` calls with no improvement in ``best_so_far``."""
+        return self._stagnant_iterations
 
     def get_temperature(self) -> float:
         """Return the current temperature.
@@ -137,11 +155,11 @@ class TemperatureSchedule:
             self._initial_temperature = self.temperature
         else:
             C = self._compute_heat_capacity(energies)
-            print(
-                f"Temperature: {self.temperature:.4f}, "
-                f"variance: {float(np.var(energies)):.4f}, "
-                f"std: {float(np.std(energies)):.4f}, "
-                f"C: {float(C):.4f}"
+            self.last_heat_capacity = C
+            self._reporter.event(
+                "temp",
+                f"T={self.temperature:.4f}  var={float(np.var(energies)):.4f}  "
+                f"std={float(np.std(energies)):.4f}  C={float(C):.4f}",
             )
             if C > 1:
                 self.temperature *= self.slow
@@ -201,11 +219,11 @@ class TemperatureSchedule:
             new_temperature = min(
                 self.temperature * self.reheat_factor, self._initial_temperature
             )
-            print(
-                f"[TemperatureSchedule] Reheating: no improvement in "
-                f"best_so_far for {self._stagnant_iterations} iterations "
-                f"(patience={self.reheat_patience}). "
-                f"T {self.temperature:.4f} -> {new_temperature:.4f}"
+            self._reporter.event(
+                "temp",
+                f"reheating after {self._stagnant_iterations} stagnant iterations "
+                f"(patience={self.reheat_patience}): "
+                f"T {self.temperature:.4f} -> {new_temperature:.4f}",
             )
             self.temperature = new_temperature
             self._stagnant_iterations = 0

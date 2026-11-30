@@ -34,6 +34,7 @@ def _unit(vectors) -> np.ndarray:
         {"sigma": "bogus"},
         {"sigma_k": 0},
         {"energy_penalty": -0.5},
+        {"symmetry_weight": -0.5},
         {"pool": "max"},
         {"max_refills": -1},
     ],
@@ -287,3 +288,115 @@ def test_identical_features_are_still_all_selectable():
     features = np.tile(_unit([[1.0, 0.0]]), (5, 1))
     picked = NoveltySelector(sigma=0.5).select(features, k=5)
     assert sorted(picked) == [0, 1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# disorder() / symmetry_weight
+# ---------------------------------------------------------------------------
+
+
+def test_disorder_is_zero_for_structures_with_fewer_than_two_atoms():
+    selector = NoveltySelector()
+    scores = selector.disorder([np.zeros((0, 4)), np.ones((1, 4))])
+    assert list(scores) == [0.0, 0.0]
+
+
+def test_disorder_is_zero_when_every_atom_is_identical():
+    """A perfectly symmetric structure -- every atom in the same local
+    environment -- has zero internal disorder."""
+    selector = NoveltySelector()
+    identical = np.tile([[1.0, 0.0, 0.0]], (6, 1))
+    assert selector.disorder([identical])[0] == pytest.approx(0.0)
+
+
+def test_disorder_increases_with_atom_feature_spread():
+    selector = NoveltySelector()
+    tight = np.array([[1.0, 0.0], [1.01, 0.0], [0.99, 0.0]])
+    spread = np.array([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
+
+    scores = selector.disorder([tight, spread])
+    assert scores[0] < scores[1]
+
+
+def test_disorder_matches_mean_pairwise_distance_up_to_a_factor_of_two():
+    """The O(N) centroid formulation must agree with the O(N^2) pairwise
+    one it is a cheaper way of computing."""
+    rng = np.random.default_rng(0)
+    atoms_f = rng.normal(size=(6, 5))
+
+    selector = NoveltySelector()
+    centroid_form = selector.disorder([atoms_f])[0]
+
+    diffs = atoms_f[:, None, :] - atoms_f[None, :, :]
+    pairwise_mean = np.mean(np.sum(diffs**2, axis=-1))
+    assert centroid_form == pytest.approx(pairwise_mean / 2.0)
+
+
+def test_symmetry_weight_zero_ignores_atom_features():
+    """Default symmetry_weight=0 must reproduce plain selection even when
+    candidate_atom_features is supplied."""
+    features = _unit([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    energies = [-5.0, -4.5, -4.0]
+    atom_features = [
+        np.array([[1.0, 0.0]] * 10),  # symmetric
+        np.random.default_rng(1).normal(size=(10, 2)),  # disordered
+        np.array([[0.0, 1.0]] * 10),  # symmetric
+    ]
+
+    without = NoveltySelector(sigma=0.5, energy_penalty=0.0).select(
+        features, k=3, candidate_energies=energies
+    )
+    with_unused_atoms = NoveltySelector(sigma=0.5, energy_penalty=0.0).select(
+        features, k=3, candidate_energies=energies, candidate_atom_features=atom_features
+    )
+    assert without == with_unused_atoms
+
+
+def test_symmetry_weight_prefers_the_less_disordered_candidate():
+    """Two candidates tied on energy and crowding: the one with more
+    internally-similar atom features must be picked first."""
+    # Orthogonal features -> no crowding penalty either way.
+    features = np.eye(2)
+    energies = [0.0, 0.0]  # tied
+
+    symmetric_atoms = np.tile([[1.0, 0.0, 0.0]], (10, 1))
+    disordered_atoms = _unit(np.random.default_rng(2).normal(size=(10, 3)))
+    # Candidate 0 is disordered, candidate 1 is symmetric.
+    atom_features = [disordered_atoms, symmetric_atoms]
+
+    selector = NoveltySelector(sigma=0.1, energy_penalty=0.0, symmetry_weight=1.0)
+    picked = selector.select(
+        features, k=1, candidate_energies=energies, candidate_atom_features=atom_features
+    )
+    assert picked == [1]
+
+
+def test_symmetry_weight_without_atom_features_is_a_no_op():
+    """symmetry_weight set but candidate_atom_features not supplied at
+    call time must not error, and must not affect the result."""
+    features = _unit([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    energies = [-5.0, -4.5, -4.0]
+
+    plain = NoveltySelector(sigma=0.5, energy_penalty=0.0).select(
+        features, k=3, candidate_energies=energies
+    )
+    symmetry_configured = NoveltySelector(
+        sigma=0.5, energy_penalty=0.0, symmetry_weight=5.0
+    ).select(features, k=3, candidate_energies=energies)
+
+    assert plain == symmetry_configured
+
+
+def test_last_disorder_mean_is_recorded():
+    features = np.eye(2)
+    atom_features = [
+        np.tile([[1.0, 0.0]], (4, 1)),
+        np.random.default_rng(3).normal(size=(4, 2)),
+    ]
+
+    selector = NoveltySelector(sigma=0.1, symmetry_weight=1.0)
+    assert selector.last_disorder_mean is None
+
+    selector.select(features, k=2, candidate_atom_features=atom_features)
+    assert selector.last_disorder_mean is not None
+    assert selector.last_disorder_mean > 0.0

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from go_diff.reporter import default_reporter
+
 from .temperature import TemperatureSchedule
 
 
@@ -203,6 +205,16 @@ class NoveltyGuidanceSchedule:
         self.target_displacement: float | None = None
         self._best_so_far: float | None = None
         self._stagnant_iterations: int = 0
+        self._reporter = default_reporter()
+
+    def set_reporter(self, reporter) -> None:
+        """Attach a :class:`~go_diff.reporter.Reporter` for console output."""
+        self._reporter = reporter
+
+    @property
+    def stagnant_iterations(self) -> int:
+        """Consecutive calls with no improvement in ``best_so_far``."""
+        return self._stagnant_iterations
 
     def get_guidance(self, temperature_schedule: TemperatureSchedule) -> None:
         """Always ``None``: this schedule never drives a literal guidance
@@ -244,11 +256,11 @@ class NoveltyGuidanceSchedule:
                     (self.target_displacement or 0.0) + self.step,
                     self.max_target_displacement,
                 )
-                print(
-                    f"[NoveltyGuidanceSchedule] No improvement in best_so_far "
-                    f"for {self._stagnant_iterations} iterations "
-                    f"(patience={self.patience}). "
-                    f"target_displacement {self.target_displacement} -> {new_value}"
+                self._reporter.event(
+                    "novelty",
+                    f"stagnant {self._stagnant_iterations} iterations "
+                    f"(patience={self.patience}): "
+                    f"target_displacement {self.target_displacement} -> {new_value}",
                 )
                 self.target_displacement = new_value
                 self._stagnant_iterations = 0

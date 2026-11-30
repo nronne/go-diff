@@ -136,3 +136,31 @@ def resolve_sigma(sigma: float | str, features: np.ndarray, sigma_k: int = 5) ->
             return _knn_bandwidth(features, k=sigma_k)
         raise ValueError(f"sigma must be a float, 'median', or 'knn', got {sigma!r}")
     return float(sigma)
+
+
+def _kernel_density(features: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian kernel density of *features* at each of its own members.
+
+    Shared by :meth:`~go_diff.controllers.NoveltyWeighting.density` and
+    :class:`~go_diff.controllers.BufferEvictionSchedule`, which both need
+    "how crowded is this pool around each of its own points" and should
+    mean the same thing by it.
+
+    Includes each point's own kernel (distance zero), so the returned
+    density is always ``>= 1`` and an isolated structure sits at the floor.
+
+    Parameters
+    ----------
+    features : np.ndarray
+        Unit-norm feature vectors of shape ``(n, n_features)``.
+    sigma : float
+        Bandwidth of the Gaussian kernel, in the same units as pairwise
+        distances between *features* — typically resolved via
+        :func:`resolve_sigma` first.
+
+    Returns
+    -------
+    np.ndarray of float, shape ``(n,)``
+    """
+    d2 = _squared_distances(features, features)
+    return np.exp(-d2 / (2.0 * sigma**2)).sum(axis=1)

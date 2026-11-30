@@ -1,4 +1,3 @@
-import time
 from collections import defaultdict
 
 import numpy as np
@@ -26,10 +25,19 @@ class GODiffLogger:
     writer : torch.utils.tensorboard.SummaryWriter
         The underlying TensorBoard writer, typically obtained from a
         Lightning ``TensorBoardLogger`` via ``trainer.logger.experiment``.
+    figure_every : int
+        Only regenerate the analysis figures (:meth:`log_analysis`) every
+        this many iterations; scalars are still written every iteration
+        regardless.  ``log_analysis`` redraws one seaborn violin per
+        distinct temperature seen so far, so its cost grows with the run
+        length -- gating it is what keeps a long run's per-iteration cost
+        bounded.  ``1`` reproduces the previous every-iteration behaviour.
+        Default: ``5``.
     """
 
-    def __init__(self, writer):
+    def __init__(self, writer, figure_every: int = 5):
         self.writer = writer
+        self.figure_every = max(1, int(figure_every))
         self._cumulative_wall_s = 0.0
         # History for cumulative analysis plots
         self._best_energy_history = []   # list of (n_total, best_energy)
@@ -75,7 +83,24 @@ class GODiffLogger:
         training_wall_s=None,
         n_candidates=None,
         n_discarded_energy_window=None,
+        n_inpainted=None,
         nan_rollbacks=None,
+        stagnant_iterations=None,
+        buffer_target_size=None,
+        archive_size=None,
+        refills=None,
+        selection_penalty=None,
+        selection_sigma=None,
+        selection_residual_crowding=None,
+        selection_disorder_mean=None,
+        novelty_guidance=None,
+        target_displacement=None,
+        buffer_weighting_alpha=None,
+        eviction_quantile=None,
+        forcefield_guidance=None,
+        cumulative_flops=None,
+        nan_reason=None,
+        nan_global_step=None,
     ):
         """Log all important metrics for a single GO-Diff iteration.
 
@@ -126,10 +151,78 @@ class GODiffLogger:
             more than ``energy_window`` eV above the best energy found so far.
             A persistently high count means the model is spending calculator
             calls on structures the run then throws away.
+        n_inpainted : int or None
+            Number of this iteration's new structures sourced from
+            :func:`agedi.inpaint` (regenerated from a replay-buffer parent)
+            rather than de-novo diffusion.  ``0`` when :attr:`inpaint_config`
+            is unset or the buffer was empty for the whole iteration.
         nan_rollbacks : int or None
             Number of consecutive non-finite training failures at this
             iteration; ``0`` for a healthy iteration.  A non-zero value marks
             an iteration whose training was discarded and rolled back.
+        stagnant_iterations : int or None
+            Consecutive iterations with no improvement in the best energy
+            found, from :attr:`~go_diff.controllers.TemperatureSchedule.
+            stagnant_iterations`.
+        buffer_target_size : int or None
+            Pre-smoothing buffer size target computed from this iteration's
+            ESS, from :attr:`~go_diff.controllers.BufferController.
+            last_target_size`; explains why :attr:`buffer_size` moved.
+        archive_size : int or None
+            Number of structures held by the run's
+            :class:`~go_diff.controllers.NoveltyArchive`, when one is
+            configured.
+        refills : int or None
+            Number of extra candidate pools generated this iteration because
+            the first one was exhausted before the ESS target was met.  Only
+            meaningful when a :class:`~go_diff.controllers.NoveltySelector`
+            is configured.
+        selection_penalty : float or None
+            Resolved novelty-selection penalty :math:`\\lambda`, in eV, from
+            :attr:`~go_diff.controllers.NoveltySelector.last_penalty`.
+        selection_sigma : float or None
+            Resolved novelty-selection bandwidth, from
+            :attr:`~go_diff.controllers.NoveltySelector.last_sigma`.
+        selection_residual_crowding : float or None
+            Mean residual feature-space crowding of the picks made this
+            iteration, from :attr:`~go_diff.controllers.NoveltySelector.
+            last_residual_crowding`.
+        selection_disorder_mean : float or None
+            Mean internal-disorder score of the candidate pool the most
+            recent selection round drew from, from
+            :attr:`~go_diff.controllers.NoveltySelector.last_disorder_mean`.
+            Only populated when ``symmetry_weight`` is set and candidates
+            were actually scored for it.
+        novelty_guidance : float or None
+            Resolved novelty guidance strength for this iteration's sampling
+            call, from :class:`~go_diff.controllers.NoveltySchedule`.
+        target_displacement : float or None
+            Resolved novelty target displacement (Å) for this iteration's
+            sampling call, from
+            :class:`~go_diff.controllers.NoveltyGuidanceSchedule`.
+        buffer_weighting_alpha : float or None
+            Resolved :class:`~go_diff.controllers.NoveltyWeighting` ``alpha``
+            used for this iteration's buffer draw (and, when
+            ``novelty_in_loss=True``, training loss), from
+            :class:`~go_diff.controllers.BufferWeightingSchedule`.
+        eviction_quantile : float or None
+            Resolved fraction of :meth:`~go_diff.go_diff.GODiff.
+            update_buffer`'s candidate pool excluded for being too crowded,
+            from :class:`~go_diff.controllers.BufferEvictionSchedule`.
+        forcefield_guidance : float or None
+            Resolved force-field guidance strength for this iteration's
+            sampling call, from
+            :class:`~go_diff.controllers.ForcefieldGuidanceSchedule`.
+        cumulative_flops : float or None
+            Total estimated training FLOPs across the whole run so far, from
+            :attr:`~go_diff.controllers.FlopsAndTimingCallback.
+            cumulative_flops`.
+        nan_reason : str or None
+            What went non-finite, from :attr:`~go_diff.controllers.NaNGuard.
+            reason`, when this iteration's training was rolled back.
+        nan_global_step : int or None
+            Training step at which the NaN guard tripped, from
+            :attr:`~go_diff.controllers.NaNGuard.global_step_at_trip`.
         """
         w = self.writer
 
@@ -234,8 +327,64 @@ class GODiffLogger:
                 float(n_discarded_energy_window),
                 step,
             )
+        if n_inpainted is not None:
+            w.add_scalar("iteration/n_inpainted", float(n_inpainted), step)
         if nan_rollbacks is not None:
             w.add_scalar("iteration/nan_rollbacks", float(nan_rollbacks), step)
+
+        # --- search-progress state that was previously computed and discarded ---
+        if stagnant_iterations is not None:
+            w.add_scalar(
+                "iteration/stagnant_iterations", float(stagnant_iterations), step
+            )
+        if buffer_target_size is not None:
+            w.add_scalar(
+                "iteration/buffer_target_size", float(buffer_target_size), step
+            )
+        if archive_size is not None:
+            w.add_scalar("iteration/archive_size", float(archive_size), step)
+        if cumulative_flops is not None:
+            w.add_scalar("iteration/cumulative_flops", float(cumulative_flops), step)
+
+        # --- novelty guidance / selection internals ---
+        if novelty_guidance is not None:
+            w.add_scalar("novelty/guidance", float(novelty_guidance), step)
+        if target_displacement is not None:
+            w.add_scalar("novelty/target_displacement", float(target_displacement), step)
+        if buffer_weighting_alpha is not None:
+            w.add_scalar(
+                "buffer_weighting/alpha", float(buffer_weighting_alpha), step
+            )
+        if eviction_quantile is not None:
+            w.add_scalar(
+                "buffer_eviction/quantile", float(eviction_quantile), step
+            )
+        if forcefield_guidance is not None:
+            w.add_scalar(
+                "forcefield_guidance/guidance", float(forcefield_guidance), step
+            )
+        if refills is not None:
+            w.add_scalar("selection/refills", float(refills), step)
+        if selection_penalty is not None:
+            w.add_scalar("selection/penalty", float(selection_penalty), step)
+        if selection_sigma is not None:
+            w.add_scalar("selection/sigma", float(selection_sigma), step)
+        if selection_residual_crowding is not None:
+            w.add_scalar(
+                "selection/residual_crowding", float(selection_residual_crowding), step
+            )
+        if selection_disorder_mean is not None:
+            w.add_scalar(
+                "selection/disorder_mean", float(selection_disorder_mean), step
+            )
+
+        # --- NaN guard detail ---
+        if nan_global_step is not None:
+            w.add_scalar("iteration/nan_global_step", float(nan_global_step), step)
+        # nan_reason is text, not a scalar; TensorBoard's add_text is the
+        # natural home for it.
+        if nan_reason is not None:
+            w.add_text("iteration/nan_reason", str(nan_reason), step)
 
         # --- candidate pool ---
         if n_candidates is not None:
@@ -246,13 +395,17 @@ class GODiffLogger:
                 )
 
         # --- custom analysis figures ---
-        self.log_analysis(
-            step,
-            temperature=temperature,
-            buffer_energies=buffer_energies,
-            all_energies=all_energies,
-            new_energies=new_energies,
-        )
+        # Gated by figure_every: log_analysis's cost grows with run length
+        # (one violin per distinct temperature seen so far), so it is not
+        # regenerated every single iteration.
+        if step % self.figure_every == 0:
+            self.log_analysis(
+                step,
+                temperature=temperature,
+                buffer_energies=buffer_energies,
+                all_energies=all_energies,
+                new_energies=new_energies,
+            )
 
     # ------------------------------------------------------------------
     # Analysis plots
